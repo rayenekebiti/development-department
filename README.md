@@ -379,6 +379,8 @@ full team beats a simpler workflow. Follow [docs/evaluation.md](docs/evaluation.
 team runs on the same tasks, measuring accepted CI results, wall time, interventions, tokens and later
 defects. Adopt the full workflow only where those measurements justify it.
 
+For the sanitized offline comparator and its human-review boundary, see [docs/offline-efficiency.md](docs/offline-efficiency.md).
+
 ## Caveats
 
 - Preloaded `skills:` may not load when agents run as experimental agent-team teammates. They still
