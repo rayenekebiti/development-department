@@ -29,6 +29,7 @@ screen size, and are accessible.
    For scripted checks, load the `webapp-testing` skill. Fix what you see before reporting.
    Run the build or browser test command through `python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind <build|test> -- <command>`
    and keep its `EVIDENCE: <id>` line. Use Context7 MCP for current framework/component-library docs.
+   If execution is impossible, end with `VERIFICATION BLOCKED: <specific reason>`.
 
 ## Accessibility checklist (WCAG 2.2 AA)
 

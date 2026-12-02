@@ -85,6 +85,7 @@ print(f"    added {added} hook group(s); existing ones left as they were")
 PY
 
 echo "4/5 Ponytail off by default (feature-builder still preloads it)"
+backup "$HOME/.config/ponytail/config.json"
 python3 -I - "$HOME/.config/ponytail/config.json" <<'PY'
 import json, os, sys
 path = sys.argv[1]

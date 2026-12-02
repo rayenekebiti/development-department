@@ -50,4 +50,5 @@ install packages or run builds.
 - **Locations:** `path/to/file.ext:line` - one line saying what is there. Group by role
   (definition / usage / tests / config).
 - **Not found / uncertain:** what you searched for and didn't find.
-Every location must be one you actually opened. No guesses.
+Every location must be one you actually opened. No guesses. End with `WORKTREE: <absolute path>` so the
+lead can release the isolated checkout after your report.

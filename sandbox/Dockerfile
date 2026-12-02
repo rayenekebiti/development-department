@@ -11,21 +11,19 @@ RUN apt-get update \
     && npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force
 
-# The node account starts as 1000:1000. Match the bind-mount owner when the host differs.
-RUN if [ "$HOST_GID" != "1000" ]; then groupmod --gid "$HOST_GID" node; fi \
-    && if [ "$HOST_UID" != "1000" ]; then usermod --uid "$HOST_UID" --gid "$HOST_GID" node; fi \
-    && mkdir -p /home/node /opt/development-department \
+# Use numeric ownership directly: remapping the node account collides when a host UID/GID already exists.
+RUN mkdir -p /home/node /opt/development-department \
     && chown -R "$HOST_UID:$HOST_GID" /home/node /opt/development-department
 
-COPY --chown=node:node agents /opt/development-department/agents
-COPY --chown=node:node hooks /opt/development-department/hooks
-COPY --chown=node:node settings /opt/development-department/settings
-COPY --chown=node:node install.sh /opt/development-department/install.sh
+COPY --chown=${HOST_UID}:${HOST_GID} agents /opt/development-department/agents
+COPY --chown=${HOST_UID}:${HOST_GID} hooks /opt/development-department/hooks
+COPY --chown=${HOST_UID}:${HOST_GID} settings /opt/development-department/settings
+COPY --chown=${HOST_UID}:${HOST_GID} install.sh /opt/development-department/install.sh
 COPY sandbox/container-settings.json /etc/development-department/settings.json
 COPY sandbox/entrypoint.sh /usr/local/bin/development-department-entrypoint
 RUN chmod 0555 /usr/local/bin/development-department-entrypoint
 
-USER node
+USER ${HOST_UID}:${HOST_GID}
 ENV HOME=/home/node \
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
 WORKDIR /work

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -73,7 +74,7 @@ def git(cwd, *args, check=True):
 
 
 def snapshot(cwd):
-    """Hash HEAD's files and non-ignored untracked files without following symlinks."""
+    """Hash worktree files and porcelain state without following symlinks."""
     try:
         root = os.path.realpath(git(cwd, "rev-parse", "--show-toplevel").stdout.strip())
         head = git(root, "rev-parse", "HEAD").stdout.strip()
@@ -91,12 +92,17 @@ def snapshot(cwd):
             if os.path.islink(path):
                 digest.update(b"symlink\0" + os.readlink(path).encode("utf-8", "surrogateescape"))
             elif os.path.isfile(path):
-                digest.update(b"file\0")
+                mode = stat.S_IMODE(os.stat(path, follow_symlinks=False).st_mode)
+                digest.update(f"file\0{mode:04o}\0".encode("ascii"))
                 with open(path, "rb") as f:
                     for chunk in iter(lambda: f.read(1024 * 1024), b""):
                         digest.update(chunk)
             elif os.path.isdir(path):  # A gitlink (submodule) is listed as one path.
                 submodule = git(path, "rev-parse", "HEAD", check=False).stdout.strip()
+                dirty = git(path, "status", "--porcelain=v1", "--untracked-files=all", check=False)
+                if dirty.returncode != 0 or dirty.stdout.strip():
+                    raise VerificationError(
+                        f"cannot fingerprint dirty or unreadable submodule {relative}; clean it first")
                 digest.update(b"gitlink\0" + submodule.encode("ascii", "replace"))
             else:
                 digest.update(b"unreadable\0")
@@ -129,6 +135,15 @@ def run_check(kind, command, cwd):
     sys.stdout.write(output)
     sys.stdout.flush()
     after = snapshot(before["root"])
+    command_exit_code = exit_code
+    changed = before["head"] != after["head"] or before["tree_hash"] != after["tree_hash"]
+    if changed:
+        notice = ("\nverification: HEAD or worktree files changed during the command; "
+                  "this result does not describe one immutable tree and is rejected.\n")
+        output += notice
+        sys.stdout.write(notice)
+        if exit_code == 0:
+            exit_code = 2
     record = {
         "version": 1,
         "record_type": "check",
@@ -139,7 +154,9 @@ def run_check(kind, command, cwd):
         "started_at": started_at,
         "finished_at": utc_now(),
         "duration_ms": round((time.monotonic() - started) * 1000),
+        "command_exit_code": command_exit_code,
         "exit_code": exit_code,
+        "worktree_changed": changed,
         "output_tail": output[-4000:],
         **after,
     }
@@ -149,19 +166,43 @@ def run_check(kind, command, cwd):
 
 
 def github_ci(root, head):
-    """Read GitHub's check runs and legacy commit statuses for one immutable commit."""
+    """Read every page of GitHub check runs and statuses for one immutable commit."""
+    def api(endpoint):
+        result = subprocess.run(
+            ["gh", "api", endpoint], cwd=root, check=True, capture_output=True, text=True)
+        return json.loads(result.stdout)
+
     try:
         repo = subprocess.run(
             ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
             cwd=root, check=True, capture_output=True, text=True).stdout.strip()
-        runs_result = subprocess.run(
-            ["gh", "api", f"repos/{repo}/commits/{head}/check-runs"], cwd=root,
-            check=True, capture_output=True, text=True)
-        status_result = subprocess.run(
-            ["gh", "api", f"repos/{repo}/commits/{head}/status"], cwd=root,
-            check=True, capture_output=True, text=True)
-        runs = json.loads(runs_result.stdout).get("check_runs", [])
-        combined = json.loads(status_result.stdout)
+        runs = []
+        page = 1
+        while True:
+            payload = api(f"repos/{repo}/commits/{head}/check-runs?per_page=100&page={page}")
+            batch = payload.get("check_runs", [])
+            runs.extend(batch)
+            total = int(payload.get("total_count", len(runs)))
+            if not batch or len(runs) >= total:
+                break
+            page += 1
+            if page > 1000:
+                raise ValueError("check-run pagination did not terminate")
+        statuses = []
+        combined = {}
+        page = 1
+        while True:
+            payload = api(f"repos/{repo}/commits/{head}/status?per_page=100&page={page}")
+            if page == 1:
+                combined = payload
+            batch = payload.get("statuses", [])
+            statuses.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+            if page > 1000:
+                raise ValueError("commit-status pagination did not terminate")
+        combined["statuses"] = statuses
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         detail = getattr(exc, "stderr", "") or str(exc)
         raise VerificationError(f"cannot read GitHub checks for {head}: {detail.strip()}") from exc
@@ -177,8 +218,10 @@ def github_ci(root, head):
         raise VerificationError("GitHub checks did not pass: " + ", ".join(rejected))
     if statuses and combined.get("state") != "success":
         raise VerificationError(f"combined commit status is {combined.get('state')}, not success")
-    if not runs and not statuses:
-        raise VerificationError(f"no GitHub checks or commit statuses exist for {head}")
+    successful_runs = [r for r in runs if r.get("conclusion") == "success"]
+    successful_statuses = [s for s in statuses if s.get("state") == "success"]
+    if not successful_runs and not successful_statuses:
+        raise VerificationError(f"no successful GitHub checks or commit statuses exist for {head}")
     return {
         "repository": repo,
         "sha": head,
@@ -197,6 +240,8 @@ def validate_checks(ids, current, required_head=None):
         record = load_record(record_id)
         if record.get("record_type") != "check":
             raise VerificationError(f"{record_id} is not a check record")
+        if record.get("worktree_changed"):
+            raise VerificationError(f"{record_id} changed the worktree while the check ran")
         if record.get("exit_code") != 0:
             raise VerificationError(f"{record_id} recorded exit code {record.get('exit_code')}")
         if record.get("root") != current["root"]:

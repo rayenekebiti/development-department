@@ -49,9 +49,11 @@ class RepositoryCase(unittest.TestCase):
             return verification.run_check(
                 kind, [sys.executable, "-c", f"print('ran'); raise SystemExit({code})"], str(self.repo))
 
-    def gate(self, message, agent="feature-builder"):
-        event = {"cwd": str(self.repo), "agent_id": "a1", "agent_type": agent,
-                 "session_id": "s1", "last_assistant_message": message, "stop_hook_active": False}
+    def gate(self, message, agent="feature-builder", retry=False, cwd=None):
+        if "EVIDENCE:" in message and "WORKTREE:" not in message:
+            message += f"\nWORKTREE: {self.repo}"
+        event = {"cwd": cwd or str(self.repo), "agent_id": "a1", "agent_type": agent,
+                 "session_id": "s1", "last_assistant_message": message, "stop_hook_active": retry}
         with mock.patch("sys.stdin", io.StringIO(json.dumps(event))), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             result = evidence_gate.main()
@@ -87,6 +89,49 @@ class VerificationTest(RepositoryCase):
         with self.assertRaisesRegex(verification.VerificationError, "stale"):
             verification.validate_checks([check["id"]], verification.snapshot(str(self.repo)))
 
+    def test_mode_change_makes_evidence_stale(self):
+        check = self.check()
+        (self.repo / "app.py").chmod(0o755)
+        with self.assertRaisesRegex(verification.VerificationError, "stale"):
+            verification.validate_checks([check["id"]], verification.snapshot(str(self.repo)))
+
+    def test_committing_verified_contents_does_not_make_local_evidence_stale(self):
+        (self.repo / "app.py").write_text("print('verified')\n")
+        check = self.check()
+        self.commit()
+        current = verification.snapshot(str(self.repo))
+        self.assertTrue(current["clean"])
+        self.assertNotEqual(current["head"], check["head"])
+        self.assertEqual(verification.validate_checks([check["id"]], current)[0]["id"], check["id"])
+
+    def test_command_cannot_test_one_tree_and_fingerprint_another(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            record = verification.run_check("test", [
+                sys.executable, "-c", "from pathlib import Path; Path('app.py').write_text('changed\\n')"
+            ], str(self.repo))
+        self.assertEqual(record["command_exit_code"], 0)
+        self.assertEqual(record["exit_code"], 2)
+        self.assertTrue(record["worktree_changed"])
+        with self.assertRaisesRegex(verification.VerificationError, "changed the worktree"):
+            verification.validate_checks([record["id"]], verification.snapshot(str(self.repo)))
+
+    def test_dirty_submodule_cannot_be_accepted_as_unchanged(self):
+        child = Path(self.temp.name) / "child"
+        child.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(child)], check=True)
+        subprocess.run(["git", "-C", str(child), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(child), "config", "user.name", "Tests"], check=True)
+        (child / "child.py").write_text("print('child')\n")
+        subprocess.run(["git", "-C", str(child), "add", "child.py"], check=True)
+        subprocess.run(["git", "-C", str(child), "commit", "-qm", "child"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "protocol.file.allow=always",
+                        "submodule", "add", "-q", str(child), "vendor/child"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "submodule"], check=True)
+        check = self.check()
+        (self.repo / "vendor/child/child.py").write_text("print('dirty')\n")
+        with self.assertRaisesRegex(verification.VerificationError, "dirty.*submodule"):
+            verification.validate_checks([check["id"]], verification.snapshot(str(self.repo)))
+
     def test_ci_mode_requires_clean_head_and_ci(self):
         check = self.check()
         with contextlib.redirect_stdout(io.StringIO()):
@@ -118,6 +163,49 @@ class VerificationTest(RepositoryCase):
                 self.assertRaisesRegex(verification.VerificationError, "not final HEAD"):
             verification.finalize([check["id"]], str(self.repo), True)
 
+    def github_ci(self, runs, statuses, state="success"):
+        def request(command, **_kwargs):
+            if command[:2] == ["gh", "repo"]:
+                return mock.Mock(stdout="example/repository\n")
+            if "check-runs" in command[2]:
+                return mock.Mock(stdout=json.dumps({"check_runs": runs}))
+            return mock.Mock(stdout=json.dumps({"state": state, "statuses": statuses}))
+
+        with mock.patch.object(verification.subprocess, "run", side_effect=request):
+            return verification.github_ci(str(self.repo), "a" * 40)
+
+    def test_ci_rejects_only_neutral_or_skipped_results(self):
+        runs = [{"name": "optional", "status": "completed", "conclusion": "neutral"},
+                {"name": "skipped", "status": "completed", "conclusion": "skipped"}]
+        with self.assertRaisesRegex(verification.VerificationError, "no successful"):
+            self.github_ci(runs, [], state="success")
+
+    def test_ci_accepts_real_success_alongside_neutral_results(self):
+        runs = [{"name": "tests", "status": "completed", "conclusion": "success"},
+                {"name": "optional", "status": "completed", "conclusion": "neutral"}]
+        result = self.github_ci(runs, [], state="success")
+        self.assertEqual(len(result["check_runs"]), 2)
+        legacy = self.github_ci([], [{"state": "success", "context": "tests"}])
+        self.assertEqual(legacy["combined_status"], "success")
+
+    def test_ci_reads_failure_on_a_later_check_run_page(self):
+        first = [{"name": f"check-{n}", "status": "completed", "conclusion": "success"}
+                 for n in range(100)]
+        second = [{"name": "late-failure", "status": "completed", "conclusion": "failure"}]
+
+        def request(command, **_kwargs):
+            if command[:2] == ["gh", "repo"]:
+                return mock.Mock(stdout="example/repository\n")
+            if "check-runs" in command[2]:
+                payload = {"check_runs": second, "total_count": 101} if "page=2" in command[2] else {
+                    "check_runs": first, "total_count": 101}
+                return mock.Mock(stdout=json.dumps(payload))
+            return mock.Mock(stdout=json.dumps({"state": "success", "statuses": []}))
+
+        with mock.patch.object(verification.subprocess, "run", side_effect=request), \
+                self.assertRaisesRegex(verification.VerificationError, "late-failure"):
+            verification.github_ci(str(self.repo), "a" * 40)
+
 
 class EvidenceGateTest(RepositoryCase):
     def test_prose_is_not_evidence(self):
@@ -125,9 +213,14 @@ class EvidenceGateTest(RepositoryCase):
         self.assertIn("No execution evidence", output)
         self.assertIn('"decision": "block"', output)
 
-    def test_real_current_evidence_passes(self):
+    def test_real_current_evidence_passes_from_its_reported_worktree(self):
         check = self.check()
-        self.assertEqual(self.gate(f"EVIDENCE: {check['id']}"), "")
+        self.assertEqual(self.gate(f"EVIDENCE: {check['id']}", cwd="/"), "")
+
+    def test_evidence_requires_its_worktree_path(self):
+        check = self.check()
+        output = self.gate(f"EVIDENCE: {check['id']}\nWORKTREE: /one\nWORKTREE: /two")
+        self.assertIn("exactly one", output)
 
     def test_failed_or_stale_evidence_is_rejected(self):
         failed = self.check(code=1)
@@ -136,8 +229,20 @@ class EvidenceGateTest(RepositoryCase):
         (self.repo / "app.py").write_text("print('later')\n")
         self.assertIn("stale", self.gate(f"EVIDENCE: {passed['id']}"))
 
-    def test_a_blocker_can_return_but_is_not_final_acceptance(self):
-        self.assertEqual(self.gate("Could not run tests: Python is not installed"), "")
+    def test_a_structured_blocker_can_return_but_is_not_final_acceptance(self):
+        self.assertEqual(self.gate("VERIFICATION BLOCKED: Python is not installed in this checkout"), "")
+
+    def test_vague_prose_is_not_a_blocker(self):
+        for message in ("Did not run into any issues", "Any questions?", "Blocked"):
+            with self.subTest(message=message):
+                self.assertIn('"decision": "block"', self.gate(message))
+
+    def test_retry_does_not_bypass_validation(self):
+        self.assertIn('"decision": "block"', self.gate("Everything passed", retry=True))
+        check = self.check()
+        self.assertEqual(self.gate(f"EVIDENCE: {check['id']}", retry=True), "")
+        self.assertEqual(self.gate(
+            "VERIFICATION BLOCKED: The test executable is unavailable", retry=True), "")
 
 
 class TeamLoopTest(RepositoryCase):
@@ -162,6 +267,47 @@ class TeamLoopTest(RepositoryCase):
         with mock.patch.object(team_loop, "MAX", 1):
             self.assertIn("auto-continue 1/1", self.stop("STATUS: IN PROGRESS - next: one"))
             self.assertIn("paused after 1", self.stop("STATUS: IN PROGRESS - next: two"))
+
+    def test_corrupt_state_pauses_instead_of_resetting_budget(self):
+        self.loop.mkdir(parents=True)
+        (self.loop / "session.json").write_text("not json")
+        output = self.stop("STATUS: IN PROGRESS - next: keep working")
+        self.assertIn("paused", output)
+        self.assertIn("unreadable", output)
+        self.assertTrue(team_loop.load("session")["paused"])
+
+    def test_concurrent_updates_do_not_lose_turns(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import team_loop; "
+                "team_loop.continue_work('concurrent', sys.argv[2])")
+        processes = [subprocess.Popen(
+            [sys.executable, "-c", code, str(ROOT / "hooks"), f"step-{n}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for n in range(8)]
+        for process in processes:
+            _stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(team_loop.load("concurrent")["count"], 8)
+        self.assertEqual(list(self.loop.glob(".tmp-*")), [])
+
+    def test_queued_workers_cannot_restart_a_paused_budget(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import team_loop; "
+                "team_loop.MAX = 1; team_loop.continue_work('contended', sys.argv[2])")
+        processes = [subprocess.Popen(
+            [sys.executable, "-c", code, str(ROOT / "hooks"), f"step-{n}"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in range(3)]
+        outputs = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 0, stderr)
+            outputs.append(stdout)
+        joined = "\n".join(outputs)
+        self.assertEqual(joined.count('"decision": "block"'), 1)
+        self.assertIn("paused after 1", joined)
+        self.assertIn("Team loop is paused", joined)
+        state = team_loop.load("contended")
+        self.assertTrue(state["paused"])
+        self.assertEqual(state["count"], 2)
+        team_loop.clear("contended")
+        self.assertEqual(team_loop.load("contended")["count"], 0)
 
 
 if __name__ == "__main__":

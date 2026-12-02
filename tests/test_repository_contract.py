@@ -40,6 +40,27 @@ class RepositoryContract(unittest.TestCase):
         self.assertIn("http_access deny all", squid)
         self.assertIn(".anthropic.com", domains)
 
+    def test_container_proxy_is_unprivileged_and_always_stopped(self):
+        compose = (ROOT / "sandbox" / "docker-compose.yml").read_text()
+        runner = (ROOT / "sandbox" / "run.sh").read_text()
+        self.assertIn("user: proxy", compose)
+        self.assertNotIn("/run:size=16m,mode=0755", compose)
+        self.assertIn("trap cleanup EXIT", runner)
+        self.assertIn("COMPOSE_PROJECT_NAME.lock", runner)
+        self.assertIn("export AGENT_IMAGE=", runner)
+        self.assertIn("down --remove-orphans", runner)
+        self.assertIn("down --volumes --remove-orphans", runner)
+        self.assertIn('if [ "$REPO_ROOT" != "$PROJECT_DIR" ]', runner)
+        dockerfile = (ROOT / "sandbox" / "Dockerfile").read_text()
+        self.assertNotIn("groupmod", dockerfile)
+        self.assertNotIn("usermod", dockerfile)
+
+    def test_lead_reviews_explicit_diffs_and_releases_worktrees(self):
+        lead = (ROOT / "agents" / "team-lead.md").read_text()
+        self.assertIn("BASE=$(git rev-parse HEAD)", lead)
+        self.assertIn("git diff <base>...<integrated>", lead)
+        self.assertIn("git worktree remove --force", lead)
+
 
 if __name__ == "__main__":
     unittest.main()
