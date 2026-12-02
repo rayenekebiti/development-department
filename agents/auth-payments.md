@@ -50,7 +50,8 @@ come before speed. Use the provider's official SDK and current docs - APIs chang
 TDD: write the failing test for each rule above that applies (including the abuse cases: other user's id,
 replayed webhook, tampered amount, expired token), then implement until green. Run the full suite through
 `python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind test -- <command>` and keep the printed
-`EVIDENCE: <id>` line. Re-run it after any later edit.
+`EVIDENCE: <id>` line. Re-run it after any later edit. If execution is impossible, end with
+`VERIFICATION BLOCKED: <specific reason>`; never substitute prose for passing evidence.
 
 ## Isolation and report
 

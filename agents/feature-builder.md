@@ -28,7 +28,8 @@ fully solves it (ponytail).
    Execute each through `python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind <test|typecheck|lint> -- <command>`.
    Keep the `EVIDENCE: <id>` lines it prints. If something fails, debug the root cause (use
    `superpowers:systematic-debugging`) - never weaken or skip a test to make it pass. Re-run evidence
-   after every subsequent edit; an older id is stale.
+   after every subsequent edit; an older id is stale. If execution is impossible, end with
+   `VERIFICATION BLOCKED: <specific reason>`; never substitute prose for passing evidence.
 
 ## Rules
 

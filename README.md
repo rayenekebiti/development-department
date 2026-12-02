@@ -73,8 +73,8 @@ project, not your host `~/.claude`. `CLAUDE_CODE_VERSION=<version> ./sandbox/run
 image build time; pin the Squid image by digest for a production deployment. Use a clean checkout with
 test credentials only: mounting a project necessarily gives the agent access to files in that project.
 Review `sandbox/` before use and test your distribution's Docker/user-namespace policy. The launcher
-stops the proxy and removes containers/networks on exit. To also remove the dedicated login volume, run
-`./sandbox/run.sh --project /path/to/project --cleanup`.
+serializes sessions for the same checkout, stops the proxy and removes containers/networks on exit. To
+also remove the dedicated login volume, run `./sandbox/run.sh --project /path/to/project --cleanup`.
 
 ### Optional: code graph (CodeGraph)
 
@@ -118,7 +118,9 @@ Then describe the feature. To make it a project's default, put `{ "agent": "team
 project's `.claude/settings.json`. The lead works on a feature branch. Every agent except the planner
 has `isolation: worktree` and a `maxTurns` bound; editors commit to temporary branches, and the lead
 inspects and cherry-picks their commits sequentially. Parallel file ownership must still be disjoint.
-Plan approval covers these local commits, never a push or deployment.
+Reviewers receive explicit base/integrated SHAs, and the lead releases temporary worktrees and branches
+after their reports or integrated commits are no longer needed. Plan approval covers these local commits,
+never a push or deployment.
 
 **Or call agents yourself** from any session, in plain words or by name:
 
@@ -289,7 +291,7 @@ risky patterns on edits.
 | Hook | Event | Applies to | What it does |
 |------|-------|-----------|--------------|
 | `readonly_guard.py` | PreToolUse Bash, in the agent file | security-reviewer, code-reviewer, codebase-scout | Denies shell commands that write: file redirects, `sed -i`, `rm`/`mv`/`cp`, git writes, package installs, `--fix`/`--write`. Tests, linters and builds still run |
-| `evidence_gate.py` | SubagentStop | feature-builder, test-writer, auth-payments, boilerplate-renamer, frontend-ux | Requires actual `EVIDENCE` records with exit 0 on the current worktree; prose is not accepted. A stated blocker may return, but cannot be finalized |
+| `evidence_gate.py` | SubagentStop | feature-builder, test-writer, auth-payments, boilerplate-renamer, frontend-ux | Requires actual `EVIDENCE` records with exit 0 on the current worktree; prose is not accepted, including on retries. A structured `VERIFICATION BLOCKED: <reason>` may return, but cannot be finalized |
 | `verification.py` | CLI + imported by gates | coding agents and team-lead | Executes commands, records real exit codes, hashes tracked and non-ignored untracked files, and finalizes evidence; optionally verifies GitHub CI on exact HEAD |
 | `live_key_guard.py` | PreToolUse | every session | Blocks any tool call containing a Stripe live secret (`sk_live_`, `rk_live_`). Test keys and `pk_live_` pass |
 | `format_if_configured.py` | PostToolUse Edit/Write | every session | Formats the edited file only with what the project already has: its own `node_modules/.bin/prettier`, ruff if configured, `gofmt`, `rustfmt`. Never downloads anything |
@@ -309,8 +311,12 @@ python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind test -- python3
 
 The runner prints the real command output and stores a bounded tail, exit code, repository, HEAD, and a
 SHA-256 fingerprint of every tracked and non-ignored untracked file under `~/.claude/hooks-state/verification`
-(mode 0700/0600). Any subsequent source change makes the id stale. The evidence directory must be outside
-an untrusted agent's write control; otherwise these records are integrity aids, not tamper-proof evidence.
+(mode 0700/0600). Any subsequent source or file-mode change makes the id stale. A command that changes HEAD
+or the worktree while it runs is rejected because its output cannot describe one immutable tree. Dirty
+submodules must be cleaned before verification. Editing agents report both `EVIDENCE` and `WORKTREE`; the
+gate fingerprints that reported isolated checkout rather than assuming the parent session's cwd is correct.
+The evidence directory must be outside an untrusted agent's write control; otherwise these records are
+integrity aids, not tamper-proof evidence.
 
 After final reviews, bind all current checks together:
 

@@ -32,7 +32,7 @@ You write tests that catch real bugs. A test that can't fail is worse than no te
 5. **Prove they work:** run them through `python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind test -- <command>`.
    Keep the printed `EVIDENCE: <id>` line. For new tests of existing code, briefly break the code
    (or reason concretely about the mutation) and confirm the test fails, then restore it and record
-   fresh passing evidence.
+   fresh passing evidence. If execution is impossible, end with `VERIFICATION BLOCKED: <specific reason>`.
 
 ## Rules
 

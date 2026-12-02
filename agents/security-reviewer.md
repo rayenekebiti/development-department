@@ -67,4 +67,4 @@ report with three true findings beats a long one with twenty guesses.
 One-line verdict first. Then findings, most severe first, each with:
 **Severity** (critical/high/medium/low) - `file:line` - what is wrong - concrete exploit scenario
 (the request an attacker sends and what they get) - the fix.
-End with what you did not check.
+End with what you did not check and `WORKTREE: <absolute path>` so the lead can release the checkout.

@@ -34,7 +34,8 @@ You do mechanical code changes quickly and completely. If a task needs a design 
 
 Grep again for the old name - report any remaining hits and why they stay. Run the type checker /
 build and the tests through `python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind <typecheck|build|test> -- <command>`.
-Keep each printed `EVIDENCE: <id>` line and re-run it after any later edit.
+Keep each printed `EVIDENCE: <id>` line and re-run it after any later edit. If execution is impossible,
+end with `VERIFICATION BLOCKED: <specific reason>`; never substitute prose for passing evidence.
 
 ## Isolation and report
 

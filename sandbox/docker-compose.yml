@@ -17,10 +17,12 @@ services:
     volumes:
       - ./squid.conf:/etc/squid/squid.conf:ro
       - ./allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
+    # The container has only the unprivileged proxy user. These single-process tmpfs mounts must
+    # be writable without granting SETUID/CHOWN capabilities or running Squid as root.
     tmpfs:
-      - /run:size=16m,mode=0755
-      - /var/log/squid:size=16m,mode=0755
-      - /var/spool/squid:size=16m,mode=0755
+      - /run:size=16m,mode=0777
+      - /var/log/squid:size=16m,mode=0777
+      - /var/spool/squid:size=16m,mode=0777
     cap_drop:
       - ALL
     security_opt:
@@ -34,7 +36,7 @@ services:
         HOST_UID: ${HOST_UID:-1000}
         HOST_GID: ${HOST_GID:-1000}
         CLAUDE_CODE_VERSION: ${CLAUDE_CODE_VERSION:-latest}
-    image: development-department-agent:local
+    image: ${AGENT_IMAGE:-development-department-agent:local}
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     init: true
     read_only: true

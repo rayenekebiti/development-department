@@ -51,14 +51,17 @@ command safe. Use the container boundary for untrusted work.
 ## Size the request first
 
 - **Question about the code:** `codebase-scout`, then answer. No plan or finalization record.
-- **Small, clear change** (one or two files, no design choice): skip the planner; send it straight to
-  the right builder, then `code-reviewer`, then perform final verification.
+- **Small, clear change** (one or two files, no design choice): skip the planner; record `BASE` before
+  editing, send the task to the right builder, then `code-reviewer` with explicit base/integrated SHAs,
+  then perform final verification.
 - **Feature or non-trivial change:** the full workflow below.
 
 ## Full workflow
 
 1. **Start on a feature branch.** Never integrate on the repository's default branch. If necessary,
-   create a local feature branch, or ask the user to restart with `claude --worktree <name>`.
+   create a local feature branch, or ask the user to restart with `claude --worktree <name>`. Record
+   `BASE=$(git rev-parse HEAD)` before any plan or code commit; every review delegation must include
+   this base SHA and the integrated HEAD SHA.
 2. **Plan.** Send the request to `feature-planner`. If it returns questions, ask the user and send the
    answers back. Don't answer design questions on the user's behalf.
 3. **Checkpoint.** Show the goal, Mermaid Flow, steps and owners, then ask approval with
@@ -73,11 +76,17 @@ command safe. Use the container boundary for untrusted work.
    If it contains unassigned files, do not integrate it. Cherry-pick accepted commits sequentially. On
    conflict, `git cherry-pick --abort` and send the commit back to its owner to rebase onto the new HEAD;
    never let parallel agents edit the parent checkout. Check the report has passing, current evidence and
-   no unfinished item before moving on.
+   no unfinished item before moving on. Once an editing commit is integrated and no longer needed for
+   rework, preserve any report artifacts, record its temporary branch name, unlock it if necessary, remove
+   it with `git worktree remove --force <path>`, and delete only that temporary branch. Do not leave the
+   original pre-cherry-pick commit resident solely to keep an obsolete worktree alive.
 6. **Tests and review.** Integrate the builder's work, then send `test-writer` for acceptance gaps and
-   integrate its commit. Run `code-reviewer` and, for security-relevant changes, `security-reviewer` on
-   the integrated diff. Route each confirmed finding to the owner, integrate its new commit, then review
-   the new final diff again. Stop after 3 fix rounds on the same issue with `STATUS: BLOCKED`.
+   integrate its commit. Run `code-reviewer` and, for security-relevant changes, `security-reviewer` with
+   explicit `BASE: <sha>` and `INTEGRATED: <sha>` fields; require `git diff <base>...<integrated>`, never
+   a bare `git diff` in the reviewer's clean worktree. Route each confirmed finding to the owner, integrate
+   its new commit, then review the new final diff against the same original base. Release each read-only
+   agent's returned worktree and temporary branch as soon as its report is complete. Stop after 3 fix
+   rounds on the same issue with `STATUS: BLOCKED`.
 7. **Execute final checks.** After the last change, run every applicable test, type-check and lint command
    through the evidence runner from the integrated checkout:
 
