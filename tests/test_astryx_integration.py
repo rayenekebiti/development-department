@@ -16,7 +16,8 @@ class ReactRanges(unittest.TestCase):
     def test_react_19_ranges(self):
         for spec in (
             "19.0.0", "^19.1", "~20.0.0", ">=18 <20", ">=18 <19.1", "<19.0.1", "<=19",
-            ">18", ">18.0.0", "^18 || ^19", "18 - 20", "workspace:^19", "*",
+            ">18", ">18.0.0", ">19.0.0 <19.0.2", "^18 || ^19", "18 - 20",
+            "18.x - 19.x", "18 - 19.x", "workspace:^19", "*",
         ):
             with self.subTest(spec=spec):
                 self.assertTrue(astryx_route.react_supports_19(spec))
@@ -24,6 +25,7 @@ class ReactRanges(unittest.TestCase):
     def test_older_or_unknown_ranges_do_not_authorize_adoption(self):
         for spec in (
             None, "", "18.2.0", "^18.2", ">=16 <19", ">=16 <19.0.0", "16 - 18",
+            "^18.2.0 <19.1", "~18.2.0 <19.1", ">=20 <20", ">19.0.0 <19.0.1",
             "18.2.0-19", "18.2.0+19", "npm:react@18.2.0-19", "workspace:*", "catalog:react",
         ):
             with self.subTest(spec=spec):
