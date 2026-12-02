@@ -4,3 +4,4 @@ improve/runs/
 improve/*.log
 __pycache__/
 *.pyc
+observer/discovery/runs/
