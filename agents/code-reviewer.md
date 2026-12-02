@@ -5,6 +5,8 @@ model: opus
 effort: high
 color: orange
 disallowedTools: Edit, Write, NotebookEdit
+isolation: worktree
+maxTurns: 25
 skills:
   - superpowers:requesting-code-review
   - superpowers:verification-before-completion
@@ -22,8 +24,10 @@ restyle code.
 
 ## Process
 
-1. **Get the change:** `git diff <base>...HEAD` (or the files you were given) and the plan in
-   `docs/plans/` if one exists. Read every changed file in full, plus the callers of changed functions.
+1. **Get the change:** for a Git review, require the caller's explicit `BASE` and `INTEGRATED` SHAs,
+   confirm HEAD equals `INTEGRATED`, then run `git diff <base>...<integrated>`. If the caller instead
+   supplies a diff or file set, review exactly that and identify the scope in your report. Read the plan
+   in `docs/plans/` if one exists, every changed file in full, and callers of changed functions.
    If the project has a `.codegraph/` folder, get those callers from `codegraph_explore` ("who calls X")
    so callbacks and interface implementations aren't missed.
 2. **Run the checks:** the project's tests, type checker and linter. A failing check is a finding.
@@ -48,4 +52,5 @@ restyle code.
 
 Verdict first: **approve**, **approve with nits**, or **changes required**.
 Then findings, most severe first: `file:line` - the problem - failing scenario - suggested fix.
-Keep nits in one short list at the end. Say what you did not review.
+Keep nits in one short list at the end. Say what you did not review. End with `WORKTREE: <absolute path>`
+so the lead can release the isolated checkout after your report.

@@ -33,9 +33,9 @@ cd development-department
 The installer, at user scope (works in every project):
 
 1. Copies the 10 agents to `~/.claude/agents/`, the Astryx routing helper to
-   `~/.claude/tools/development-department/`, and the 5 hook scripts to `~/.claude/hooks/team/`.
-2. Adds the hook entries to `~/.claude/settings.json`. It keeps your existing settings and skips entries
-   that are already there.
+   `~/.claude/tools/development-department/`, and the 6 hook scripts to `~/.claude/hooks/team/`.
+2. Adds the hook entries to `~/.claude/settings.json` and sets `worktree.baseRef` to `head`, so an
+   isolated agent starts from the latest integrated commit. Other settings and existing hook entries are kept.
 3. Sets Ponytail's `defaultMode` to `off` (see [Plugins](#plugins)).
 4. Adds 4 plugin marketplaces and installs 18 plugins, plus the `webapp-testing` skill.
 
@@ -79,6 +79,33 @@ Then:
 - Optional: install the free scanners `security-reviewer` uses when they are present: OSV-Scanner,
   Gitleaks, Trivy, Bandit, gosec, eslint-plugin-security.
 
+### Recommended: container boundary
+
+Hooks are guardrails, not a security boundary. For work on untrusted or important repositories, run the
+whole Claude Code process in the supplied Docker environment instead of relying on command regular
+expressions. You need Docker with the Compose plugin. Start from a **separate full clone**, not a linked
+worktree (a linked worktree's `.git` file points to metadata outside its mount):
+
+```bash
+git clone https://github.com/you/project.git /path/to/project
+./sandbox/run.sh --project /path/to/project
+```
+
+The launcher builds a local image, mounts only that checkout at `/work`, uses a dedicated container home
+for Claude credentials, and passes no host API key or credential directory. The root filesystem is
+read-only, capabilities are dropped, `no-new-privileges` is set, and the Docker socket is not mounted.
+The agent sits on an internal-only network. Its only outbound route is a Squid proxy with the domain
+allowlist in `sandbox/allowed-domains.txt`; remove GitHub/npm entries when they are not needed. Claude's
+own strict Bash sandbox is also enabled, with unsandboxed retries and fail-open startup disabled.
+
+On the first run, sign in inside the container. The dedicated Docker volume retains that login for this
+project, not your host `~/.claude`. `CLAUDE_CODE_VERSION=<version> ./sandbox/run.sh ...` pins the CLI at
+image build time; pin the Squid image by digest for a production deployment. Use a clean checkout with
+test credentials only: mounting a project necessarily gives the agent access to files in that project.
+Review `sandbox/` before use and test your distribution's Docker/user-namespace policy. The launcher
+serializes sessions for the same checkout, stops the proxy and removes containers/networks on exit. To
+also remove the dedicated login volume, run `./sandbox/run.sh --project /path/to/project --cleanup`.
+
 ### Optional: code graph (CodeGraph)
 
 [CodeGraph](https://github.com/colbymchenry/codegraph) (MIT) indexes a project into a local graph of
@@ -111,14 +138,19 @@ overrides the user-level one.
 
 ## Use it
 
-**Let the lead run everything:**
+**Let the lead run everything** (inside the container, or directly on the host):
 
 ```bash
 claude --agent team-lead
 ```
 
 Then describe the feature. To make it a project's default, put `{ "agent": "team-lead" }` in that
-project's `.claude/settings.json`.
+project's `.claude/settings.json`. The lead works on a feature branch. Every agent except the planner
+has `isolation: worktree` and a `maxTurns` bound; editors commit to temporary branches, and the lead
+inspects and cherry-picks their commits sequentially. Parallel file ownership must still be disjoint.
+Reviewers receive explicit base/integrated SHAs, and the lead releases temporary worktrees and branches
+after their reports or integrated commits are no longer needed. Plan approval covers these local commits,
+never a push or deployment.
 
 **Or call agents yourself** from any session, in plain words or by name:
 
@@ -138,7 +170,7 @@ plan ──> asks you: approve the plan? ──> build ─> check ─> tests ─
 
 pauses:  STATUS: NEEDS YOU  -> lists exactly what you must do. You reply, it continues.
          STATUS: BLOCKED    -> 3 failed fixes on one issue. You steer, it continues.
-done:    STATUS: VERIFIED   -> Verification block: check output, review verdicts, weakened tests.
+done:    STATUS: VERIFIED   -> Recorded checks + FINALIZED id; CI required when TEAM_REQUIRE_CI=1.
 ```
 
 - **Decisions** (approve the plan, pick an option) come as an inline question. Answering doesn't end
@@ -149,15 +181,21 @@ done:    STATUS: VERIFIED   -> Verification block: check output, review verdicts
 - **How it keeps going:** `team_loop.py` is a Stop hook that reads the STATUS line at the end of each
   turn. On `IN PROGRESS` it sends the lead back to work. On anything else, or no STATUS line, it lets
   the turn end, so sessions that don't print STATUS lines are not affected.
-- **Safety stops:** it pauses after 40 automatic continues in a row (set `TEAM_LOOP_MAX` under `"env"`
-  in settings), or when the same next step comes up 4 times in a row. Your next message resets both.
-- **`team-lead` never commits, pushes or deploys** without your explicit OK.
+- **Bounded autonomy:** it pauses after 12 automatic continues or 60 minutes (set `TEAM_LOOP_MAX` and
+  `TEAM_LOOP_MAX_MINUTES` under `"env"` in settings), or when the same next step comes up 4 times in a
+  row. Your next message resets the counters and clock. Each delegated agent also has its own turn cap.
+- **Completion is checked:** `STATUS: VERIFIED` is rejected unless it names a valid `FINALIZED` record
+  whose checks still match the current files. With `TEAM_REQUIRE_CI=1`, the record must also name GitHub
+  checks that succeeded on the exact clean HEAD commit.
+- **Local integration, explicit publication:** plan approval covers temporary worktree commits and
+  feature-branch cherry-picks. The lead never pushes, deploys, or commits to the default branch without
+  your explicit OK.
 
 **Optional, `/goal`:** goal mode adds a second, independent check that won't let the run end until your
 condition holds. It uses the same `STATUS: VERIFIED` line:
 
 ```
-/goal Every step of <plan path> is implemented AND team-lead's final Verification block shows, from runs after the last code change, `<test command>` exit 0 AND code-reviewer's verdict on the final diff is approve or approve with nits AND security-reviewer reports no critical or high findings AND no test was deleted, skipped or weakened AND the block ends with STATUS: VERIFIED. If the block says STATUS: BLOCKED or NEEDS YOU, or after 40 turns, stop and report.
+/goal Every step of <plan path> is implemented AND verification.py validates passing evidence on the final worktree AND code-reviewer's verdict on the final integrated diff is approve or approve with nits AND security-reviewer reports no critical or high findings AND no test was deleted, skipped or weakened AND verification.py finalize emits exactly one FINALIZED id before STATUS: VERIFIED. If the block says STATUS: BLOCKED or NEEDS YOU, or the loop reaches its turn/time budget, stop and report.
 ```
 
 ## Roles
@@ -285,12 +323,46 @@ risky patterns on edits.
 | Hook | Event | Applies to | What it does |
 |------|-------|-----------|--------------|
 | `readonly_guard.py` | PreToolUse Bash, in the agent file | security-reviewer, code-reviewer, codebase-scout | Denies shell commands that write: file redirects, `sed -i`, `rm`/`mv`/`cp`, git writes, package installs, `--fix`/`--write`. Tests, linters and builds still run |
-| `evidence_gate.py` | SubagentStop | feature-builder, test-writer, auth-payments, boilerplate-renamer, frontend-ux | If the final report shows no test, check or browser results, sends the agent back once to run them. Lets it stop if it says why it couldn't |
+| `evidence_gate.py` | SubagentStop | feature-builder, test-writer, auth-payments, boilerplate-renamer, frontend-ux | Requires actual `EVIDENCE` records with exit 0 on the current worktree; prose is not accepted, including on retries. A structured `VERIFICATION BLOCKED: <reason>` may return, but cannot be finalized |
+| `verification.py` | CLI + imported by gates | coding agents and team-lead | Executes commands, records real exit codes, hashes tracked and non-ignored untracked files, and finalizes evidence; optionally verifies GitHub CI on exact HEAD |
 | `live_key_guard.py` | PreToolUse | every session | Blocks any tool call containing a Stripe live secret (`sk_live_`, `rk_live_`). Test keys and `pk_live_` pass |
 | `format_if_configured.py` | PostToolUse Edit/Write | every session | Formats the edited file only with what the project already has: its own `node_modules/.bin/prettier`, ruff if configured, `gofmt`, `rustfmt`. Never downloads anything |
-| `team_loop.py` | Stop + UserPromptSubmit | sessions that print STATUS lines | The auto-continue loop described above |
+| `team_loop.py` | Stop + UserPromptSubmit | sessions that print STATUS lines | Bounded auto-continue plus validation of the finalization record |
 
-`settings/settings-snippet.json` has the settings entries, if you'd rather add them by hand.
+`settings/settings-snippet.json` has the settings entries, if you'd rather add them by hand. Keep its
+`worktree.baseRef=head` setting when using isolated agents.
+
+### Verification and CI acceptance
+
+Run checks through the runner, using separate argv arguments rather than a shell string:
+
+```bash
+python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind test -- python3 -m unittest discover -s tests
+# output ends with: EVIDENCE: <id> (exit 0; tree ...)
+```
+
+The runner prints the real command output and stores a bounded tail, exit code, repository, HEAD, and a
+SHA-256 fingerprint of every tracked and non-ignored untracked file under `~/.claude/hooks-state/verification`
+(mode 0700/0600). Any subsequent source or file-mode change makes the id stale. A command that changes HEAD
+or the worktree while it runs is rejected because its output cannot describe one immutable tree. Dirty
+submodules must be cleaned before verification. Editing agents report both `EVIDENCE` and `WORKTREE`; the
+gate fingerprints that reported isolated checkout rather than assuming the parent session's cwd is correct.
+The evidence directory must be outside an untrusted agent's write control; otherwise these records are
+integrity aids, not tamper-proof evidence.
+
+After final reviews, bind all current checks together:
+
+```bash
+python3 -I "$HOME"/.claude/hooks/team/verification.py finalize --evidence <test-id> --evidence <lint-id>
+# FINALIZED: <id>
+```
+
+For enterprise acceptance, set `TEAM_REQUIRE_CI=1`, commit and push the feature branch after approval, then
+add `--require-ci`. This requires a clean worktree, checks executed on the same HEAD, and successful GitHub
+check runs/commit statuses for that exact SHA. Configure those workflows as **required status checks** in
+GitHub branch protection so neither the lead nor another contributor can merge a self-report instead. The
+repository's own `.github/workflows/verify.yml` runs its hook, verification, and prompt-improvement tests.
+Local finalization without CI is explicitly reported as `Acceptance: local only`.
 
 ## Uninstall
 
@@ -299,13 +371,28 @@ risky patterns on edits.
 2. Remove the hook entries that point to `.claude/hooks/team/` from `~/.claude/settings.json`.
 3. Optionally remove plugins with `claude plugin uninstall <name@marketplace>` (including `astryx@astryx`).
 
+## Evaluation and cost
+
+More agents are not assumed to be better. The lead already routes clear 1–2 file changes past the planner,
+and turn/time limits bound autonomous work. There are no published comparative results proving that the
+full team beats a simpler workflow. Follow [docs/evaluation.md](docs/evaluation.md) to compare baseline and
+team runs on the same tasks, measuring accepted CI results, wall time, interventions, tokens and later
+defects. Adopt the full workflow only where those measurements justify it.
+
 ## Caveats
 
 - Preloaded `skills:` may not load when agents run as experimental agent-team teammates. They still
   load skills on demand through the Skill tool.
-- `playwright` and `context7` run external MCP servers. Read third-party skill packs before installing them.
+- `playwright` and `context7` run external MCP servers and may receive code or repository context. Read
+  third-party skill packs before installing them; use the container allowlist and test-only credentials.
 - Astryx is Beta and React 19+ only. Its plugin is opt-in and never changes a non-Astryx app's dependencies by default.
-- The read-only guard stops accidental writes, not a determined bypass.
+- The read-only guard stops accidental writes, not a determined bypass. "Test files only" and "plan files
+  only" remain role instructions, not per-role filesystem ACLs. Worktrees isolate parallel checkouts;
+  the container isolates the whole Claude process from the host.
+- `live_key_guard.py` recognizes specific Stripe live-key patterns, not secrets generally. The sandbox's
+  dedicated credentials and egress restrictions are the stronger boundary.
+- Evidence is generated by real subprocess execution, not inferred from a report. It is not a substitute
+  for required CI, and a writable evidence store can be tampered with by a malicious agent.
 
 ## License
 
