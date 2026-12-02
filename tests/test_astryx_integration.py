@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,8 +17,9 @@ class ReactRanges(unittest.TestCase):
     def test_react_19_ranges(self):
         for spec in (
             "19.0.0", "^19.1", "~20.0.0", ">=18 <20", ">=18 <19.1", "<19.0.1", "<=19",
-            ">18", ">18.0.0", ">19.0.0 <19.0.2", "^18 || ^19", "18 - 20",
-            "18.x - 19.x", "18 - 19.x", "workspace:^19", "*",
+            ">18", ">18.0.0", ">19.0.0 <19.0.2", ">19.0.0 <=19", ">19.0.0-beta <19.0.1",
+            "^18 || ^19", "^18 || *", "18 - 20", "18.x - 19.x", "18 - 19.x", "18 - *", "* - 19",
+            "workspace:^19", "*", "*.*",
         ):
             with self.subTest(spec=spec):
                 self.assertTrue(astryx_route.react_supports_19(spec))
@@ -26,10 +28,17 @@ class ReactRanges(unittest.TestCase):
         for spec in (
             None, "", "18.2.0", "^18.2", ">=16 <19", ">=16 <19.0.0", "16 - 18",
             "^18.2.0 <19.1", "~18.2.0 <19.1", ">=20 <20", ">19.0.0 <19.0.1",
+            ">19 <20", "npm:react@>19 <20", "19.0.0-beta", "npm:react@19.0.0-beta",
             "18.2.0-19", "18.2.0+19", "npm:react@18.2.0-19", "workspace:*", "catalog:react",
         ):
             with self.subTest(spec=spec):
                 self.assertFalse(astryx_route.react_supports_19(spec))
+
+    def test_missing_node_conservatively_blocks_new_adoption(self):
+        with mock.patch.object(astryx_route.shutil, "which", return_value=None):
+            astryx_route.react_supports_19.cache_clear()
+            self.assertFalse(astryx_route.react_supports_19("^19.0.0"))
+        astryx_route.react_supports_19.cache_clear()
 
 
 class Routing(unittest.TestCase):
