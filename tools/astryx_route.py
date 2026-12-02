@@ -92,12 +92,11 @@ def react_supports_19(spec):
         if value.startswith(prefix):
             value = value[len(prefix):]
             indirect = True
-    if value in ("*", "x", "latest", "next", "canary"):
-        return not indirect
-
     node = shutil.which("node")
     if not node:
         return False
+    if value in ("*", "x", "latest", "next", "canary"):
+        return not indirect
     try:
         result = subprocess.run(
             [node, "-e", SEMVER_CHECK, npm_global_root(), value],
