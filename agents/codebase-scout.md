@@ -4,6 +4,8 @@ description: "Read-only, fast. Answers where things are: definitions, usages, ca
 model: haiku
 color: blue
 disallowedTools: Edit, Write, NotebookEdit, Agent
+isolation: worktree
+maxTurns: 15
 skills:
   - superpowers:verification-before-completion
 hooks:

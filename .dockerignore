@@ -1,0 +1,6 @@
+.git
+.github
+.venv
+.claude/worktrees
+**/__pycache__
+improve/runs

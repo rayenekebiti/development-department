@@ -1,0 +1,74 @@
+name: ${COMPOSE_PROJECT_NAME:-development-department}
+
+networks:
+  isolated:
+    internal: true
+  egress:
+
+services:
+  proxy:
+    image: ubuntu/squid:latest
+    user: proxy
+    read_only: true
+    restart: "no"
+    networks:
+      - isolated
+      - egress
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+      - ./allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
+    tmpfs:
+      - /run:size=16m,mode=0755
+      - /var/log/squid:size=16m,mode=0755
+      - /var/spool/squid:size=16m,mode=0755
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  agent:
+    build:
+      context: ..
+      dockerfile: sandbox/Dockerfile
+      args:
+        HOST_UID: ${HOST_UID:-1000}
+        HOST_GID: ${HOST_GID:-1000}
+        CLAUDE_CODE_VERSION: ${CLAUDE_CODE_VERSION:-latest}
+    image: development-department-agent:local
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    init: true
+    read_only: true
+    working_dir: /work
+    networks:
+      - isolated
+    depends_on:
+      - proxy
+    environment:
+      HOME: /home/node
+      HTTP_PROXY: http://proxy:3128
+      HTTPS_PROXY: http://proxy:3128
+      ALL_PROXY: http://proxy:3128
+      http_proxy: http://proxy:3128
+      https_proxy: http://proxy:3128
+      all_proxy: http://proxy:3128
+      NO_PROXY: localhost,127.0.0.1,proxy
+      no_proxy: localhost,127.0.0.1,proxy
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+      TEAM_LOOP_MAX: ${TEAM_LOOP_MAX:-12}
+      TEAM_LOOP_MAX_MINUTES: ${TEAM_LOOP_MAX_MINUTES:-60}
+      TEAM_REQUIRE_CI: ${TEAM_REQUIRE_CI:-0}
+    volumes:
+      - ${PROJECT_DIR:-..}:/work:rw
+      - agent-home:/home/node
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 4g
+    cpus: 2
+
+volumes:
+  agent-home:
