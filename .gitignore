@@ -2,3 +2,5 @@
 .venv/
 improve/runs/
 improve/*.log
+__pycache__/
+*.pyc
