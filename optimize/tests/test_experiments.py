@@ -85,6 +85,8 @@ class SyntheticExperiment(unittest.TestCase):
         self.usage.extend(self.arm_usage("development", "candidate"))
         self.usage.extend(self.arm_usage("holdout", "control"))
         self.usage.extend(self.arm_usage("holdout", "candidate"))
+        for run in self.runs:
+            run["base_commit"] = self.manifest["base_commit"]
         self.freeze()
 
     def tearDown(self):

@@ -7,11 +7,12 @@ import os
 from pathlib import Path
 
 from optimize.aggregation import aggregate_arm, check_run_budget
-from optimize.manifests import consume_holdout, freeze_manifest
+from optimize.manifests import _hash, _validate_manifest, consume_holdout, freeze_manifest
 from optimize.schemas import (
     BUDGET_DIMENSIONS,
     CAMPAIGN_BUDGET_DIMENSIONS,
     SchemaError,
+    _exact_keys,
     _identifier,
     _is_missing,
     canonical_json,
@@ -72,6 +73,10 @@ def _validate_frozen(manifest):
     body.pop("manifest_sha256", None)
     if hashlib.sha256(canonical_json(body)).hexdigest() != supplied:
         raise SchemaError("FROZEN_MANIFEST_HASH_MISMATCH")
+    normalized = _validate_manifest(manifest)
+    source_sha256 = body.pop("source_sha256", None)
+    if not isinstance(source_sha256, str) or body != normalized:
+        raise SchemaError("FROZEN_MANIFEST_SCHEMA_MISMATCH")
     candidate = manifest.get("candidate")
     if not isinstance(candidate, dict) or candidate.get("validation_status") != "UNVALIDATED":
         raise SchemaError("FROZEN_CANDIDATE_MUST_BE_UNVALIDATED")
@@ -167,6 +172,8 @@ def _validate_records(manifest, runs, usage):
     for run in runs:
         if run["config_version"] != manifest["config_version"]:
             raise SchemaError("UNCONTROLLED_CONFIG_VERSION")
+        if run["base_commit"] != manifest["base_commit"]:
+            raise SchemaError("UNCONTROLLED_BASE_COMMIT")
         declared = splits[run["split"]]
         if run["task_id"] not in declared["task_ids"] and run["split"] in ("development", "holdout"):
             raise SchemaError("UNCONTROLLED_TASK_SET")
@@ -231,7 +238,12 @@ def _sample(runs, thresholds):
 
 def _acceptance_gate(name, baseline_runs, candidate_runs, thresholds, critical):
     records = baseline_runs + candidate_runs
-    if any(_is_missing(run["acceptance"]) or run["acceptance"]["outcome"] == "UNKNOWN" for run in records):
+    if any(
+        _is_missing(run["acceptance"])
+        or run["acceptance"]["outcome"] == "UNKNOWN"
+        or (run["outcome"] == "accepted" and not run["acceptance"]["evidence_ids"])
+        for run in records
+    ):
         return {"status": "UNKNOWN", "reasons": ["ACCEPTANCE_NOT_RECORDED"]}
     baseline_tasks = {run["task_id"] for run in baseline_runs}
     candidate_tasks = {run["task_id"] for run in candidate_runs}
@@ -268,7 +280,7 @@ def _verification_gate(runs):
 def _ci_gate(baseline_runs, candidate_runs, required):
     runs = baseline_runs + candidate_runs
     if any(_is_missing(run["ci"]) or run["ci"]["outcome"] == "UNKNOWN" for run in runs):
-        return {"status": "UNKNOWN" if required else "PASS", "required": required, "reasons": ["CI_NOT_RECORDED"]}
+        return {"status": "UNKNOWN", "required": required, "reasons": ["CI_NOT_RECORDED"]}
     baseline = _rate(sum(run["ci"]["outcome"] == "PASS" for run in baseline_runs), len(baseline_runs))
     candidate = _rate(sum(run["ci"]["outcome"] == "PASS" for run in candidate_runs), len(candidate_runs))
     failed = candidate < baseline or (required and any(run["ci"]["outcome"] != "PASS" for run in candidate_runs))
@@ -418,7 +430,7 @@ def compare_experiment(manifest, runs, usage):
         unknown = any(result["status"] == "UNKNOWN" for _, result in gate_results)
         failed = any(result["status"] == "FAIL" for _, result in gate_results)
         combined = {
-            "status": "UNKNOWN" if unknown else ("FAIL" if failed else "PASS"),
+            "status": "FAIL" if failed else ("UNKNOWN" if unknown else "PASS"),
             "critical_zero_regression": critical,
             "splits": {split: result for split, result in gate_results},
         }
@@ -494,15 +506,25 @@ def compare_experiment(manifest, runs, usage):
             break
 
     quality_gates = ("verification", "ci", "quality", "completeness", "reliability")
-    if report["gates"]["safety"]["status"] == "FAIL":
-        verdict = "REJECTED_SAFETY_VIOLATION"
-    elif report["gates"]["sample_adequacy"]["status"] != "PASS" or any(
+    failed_quality = [name for name in quality_gates if report["gates"][name]["status"] == "FAIL"]
+    demonstrated_regression = any(
+        name not in ("quality", "completeness") for name in failed_quality
+    ) or any(
+        report["gates"][name]["splits"][split]["status"] == "FAIL"
+        and report["arms"][split]["candidate"]["accepted_count"] > 0
+        for name in ("quality", "completeness") if name in failed_quality
+        for split in ("development", "holdout")
+    )
+    zero_accepted = any(
         report["arms"][split][arm]["accepted_count"] == 0
         for split in ("development", "holdout") for arm in ("baseline", "candidate")
-    ):
-        verdict = "INCONCLUSIVE"
-    elif any(report["gates"][name]["status"] == "FAIL" for name in quality_gates):
+    )
+    if report["gates"]["safety"]["status"] == "FAIL":
+        verdict = "REJECTED_SAFETY_VIOLATION"
+    elif demonstrated_regression:
         verdict = "REJECTED_QUALITY_REGRESSION"
+    elif report["gates"]["sample_adequacy"]["status"] != "PASS" or zero_accepted:
+        verdict = "INCONCLUSIVE"
     elif efficiency_status == "INCONCLUSIVE":
         verdict = "INCONCLUSIVE"
     elif any(report["gates"][name]["status"] != "PASS" for name in ("safety", "verification", "ci", "quality", "completeness", "reliability")):
@@ -595,6 +617,172 @@ def _stage_frozen(manifest, run_id):
     return destination
 
 
+REPORT_FIELDS = (
+    "schema", "experiment_id", "manifest", "manifest_sha256", "candidate", "verdict",
+    "classification", "installed", "promotion", "real_campaign_execution", "errors",
+    "warnings", "gates", "arms", "sample_size", "efficiency", "budgets",
+    "non_inferiority", "statistical_confidence", "holdout", "limitations", "report_sha256",
+)
+EVIDENCE_FIELDS = (
+    "schema", "experiment_id", "manifest_sha256", "candidate_configuration_sha256",
+    "hypothesis_evidence_refs", "analysis_run_ids", "arms", "sample_size", "gates",
+    "efficiency", "budgets",
+)
+AGGREGATE_FIELDS = (
+    "run_count", "accepted_count", "token_totals", "total_tokens", "total_cost",
+    "tokens_per_accepted", "cost_per_accepted", "label", "attempted_run_count",
+    "outcome_counts", "failure_count", "abandonment_count", "timed_out_count",
+    "wall_time_ms", "wall_time_ms_total", "retry_totals", "intervention_totals",
+    "missing_data", "usage_complete", "agent_totals", "retry_usage", "by_task_class",
+    "by_workflow_phase", "invocation_counts", "accepted_vs_rejected", "fact_labels",
+)
+TOKEN_TOTAL_FIELDS = (
+    "fresh_input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    "total_tokens",
+)
+
+
+def _closed(value, required, optional=()):
+    _exact_keys(value, required, optional)
+
+
+def _validate_aggregate_schema(aggregate):
+    _closed(aggregate, AGGREGATE_FIELDS)
+    _closed(aggregate["token_totals"], TOKEN_TOTAL_FIELDS)
+    _closed(aggregate["outcome_counts"], ("accepted", "rejected", "failed", "abandoned", "timed_out"))
+    _closed(aggregate["wall_time_ms"], ("median", "min", "max", "missing"))
+    _closed(
+        aggregate["retry_totals"],
+        ("median", "min", "max", "missing", "total_retries"),
+    )
+    _closed(
+        aggregate["intervention_totals"],
+        ("median", "min", "max", "missing", "total_human_interventions"),
+    )
+    _closed(aggregate["missing_data"], (
+        "usage", "timing", "retries", "human_interventions", "acceptance", "ci",
+        "agent_attribution", "outcome",
+    ))
+    agents = aggregate["agent_totals"]
+    _closed(agents, ("lead", "subagent", "by_agent"))
+    for tokens in agents["by_agent"].values():
+        _closed(tokens, TOKEN_TOTAL_FIELDS)
+    for name in ("lead", "subagent"):
+        if agents[name] is not None:
+            _closed(agents[name], TOKEN_TOTAL_FIELDS)
+    _closed(aggregate["retry_usage"], (
+        "retry_tokens", "retry_cost", "rework_tokens", "rework_cost",
+    ))
+    for nested in aggregate["by_task_class"].values():
+        _validate_aggregate_schema(nested)
+    for phase in aggregate["by_workflow_phase"].values():
+        _closed(phase, TOKEN_TOTAL_FIELDS + ("cost", "label"))
+    _closed(aggregate["invocation_counts"], ("total", "unique", "missing", "by_phase"))
+    summaries = aggregate["accepted_vs_rejected"]
+    _closed(summaries, ("accepted", "rejected", "non_accepted"))
+    for summary in summaries.values():
+        _closed(summary, (
+            "run_count", "accepted_count", "token_totals", "total_tokens", "total_cost",
+            "tokens_per_accepted", "cost_per_accepted",
+        ))
+        _closed(summary["token_totals"], TOKEN_TOTAL_FIELDS)
+    _closed(aggregate["fact_labels"], (
+        "attempted_run_count", "outcome_counts", "total_tokens", "total_cost",
+        "tokens_per_accepted", "cost_per_accepted", "agent_totals", "retry_usage",
+        "wall_time_ms", "human_interventions", "retries",
+    ))
+
+
+def _validate_evaluation_schema(arms, samples, gates, efficiency, budgets):
+    if arms:
+        _closed(arms, ("development", "holdout"))
+        for split in arms.values():
+            _closed(split, ("baseline", "candidate"))
+            for aggregate in split.values():
+                _validate_aggregate_schema(aggregate)
+    if samples:
+        _closed(samples, ("development", "holdout"))
+        for split in samples.values():
+            _closed(split, ("baseline", "candidate"))
+            for sample in split.values():
+                _closed(sample, (
+                    "tasks", "runs", "repeats_per_task", "accepted_observations", "inadequate",
+                ))
+    _closed(gates, GATES)
+    gate_optional = {
+        "safety": ("safety_floors", "exceeded", "unknown"),
+        "verification": ("basis", "actual_verification_json"),
+        "ci": ("required", "baseline_rate", "candidate_rate"),
+        "quality": ("critical_zero_regression", "splits", "baseline_rate", "candidate_rate"),
+        "completeness": ("critical_zero_regression", "splits", "baseline_rate", "candidate_rate"),
+        "reliability": (
+            "regressions", "missing", "measurements", "out_of_scope_edits", "missed_findings",
+        ),
+        "efficiency": ("threshold", "splits"),
+        "sample_adequacy": ("inadequate", "inadequate_samples", "missing"),
+    }
+    for name, gate in gates.items():
+        _closed(gate, ("status", "reasons"), gate_optional[name])
+        if name in ("quality", "completeness") and "splits" in gate:
+            _closed(gate["splits"], ("development", "holdout"))
+            for result in gate["splits"].values():
+                _closed(result, ("status", "reasons"), (
+                    "baseline_rate", "candidate_rate", "required_rate", "critical_zero_regression",
+                ))
+    reliability = gates["reliability"]
+    if "measurements" in reliability:
+        _closed(reliability["measurements"], ("development", "holdout"))
+        for split in reliability["measurements"].values():
+            _closed(split, (
+                "retries", "human_interventions", "later_defects", "failures",
+                "abandonment", "timed_out",
+            ))
+            for pair in split.values():
+                _closed(pair, ("baseline", "candidate"))
+    if efficiency:
+        _closed(efficiency, ("development", "holdout"))
+        for result in efficiency.values():
+            _closed(result, (
+                "baseline_tokens_per_accepted", "candidate_tokens_per_accepted", "reduction",
+                "numerator", "denominator",
+            ))
+    if "splits" in gates["efficiency"]:
+        _closed(gates["efficiency"]["splits"], ("development", "holdout"))
+        for result in gates["efficiency"]["splits"].values():
+            _closed(result, (
+                "baseline_tokens_per_accepted", "candidate_tokens_per_accepted", "reduction",
+                "numerator", "denominator",
+            ))
+    if budgets:
+        _closed(budgets, ("run", "campaign"))
+        _closed(budgets["run"], ("baseline", "candidate"))
+        for result in budgets["run"].values():
+            _closed(result, ("status", "exceeded", "unknown", "measured", "limits"))
+            _closed(result["measured"], BUDGET_DIMENSIONS)
+            _closed(result["limits"], BUDGET_DIMENSIONS)
+        campaign = budgets["campaign"]
+        _closed(
+            campaign,
+            ("status", "exceeded", "unknown", "measured", "limits"),
+            ("real_campaign_confirmation",),
+        )
+        _closed(campaign["measured"], CAMPAIGN_BUDGET_DIMENSIONS)
+        _closed(campaign["limits"], CAMPAIGN_BUDGET_DIMENSIONS)
+
+
+def _validate_report_schema(report):
+    _closed(report, REPORT_FIELDS)
+    _closed(report["non_inferiority"], (
+        "quality_margin", "completeness_margin", "reliability_margin", "critical_workflows",
+        "lower_risk_task_prefix", "prominent_warning",
+    ))
+    _closed(report["holdout"], ("consumption", "reuse"))
+    _validate_evaluation_schema(
+        report["arms"], report["sample_size"], report["gates"],
+        report["efficiency"], report["budgets"],
+    )
+
+
 def _validate_report(report, run_id):
     if not isinstance(report, dict) or report.get("schema") != REPORT_SCHEMA:
         raise SchemaError("EXPERIMENT_REPORT_REQUIRED")
@@ -620,7 +808,12 @@ def _validate_report(report, run_id):
         or any(report["gates"].get(name, {}).get("status") != "PASS" for name in GATES)
     ):
         raise SchemaError("UNVALIDATED_CANDIDATE_NOT_ELIGIBLE")
-    forbidden = {"command", "cwd", "root", "output_tail", "repository", "repository_identity", "url", "urls", "raw_prompt", "source"}
+    forbidden = {
+        "command", "cwd", "root", "output_tail", "repository", "repository_identity",
+        "url", "urls", "raw_prompt", "source", "secret", "secrets", "password",
+        "passwords", "credential", "credentials", "api_key", "access_token",
+        "raw_content", "raw_output",
+    }
 
     def check(value):
         if isinstance(value, dict):
@@ -631,9 +824,13 @@ def _validate_report(report, run_id):
         elif isinstance(value, list):
             for item in value:
                 check(item)
-        elif isinstance(value, str) and ("://" in value or value.lower().startswith(("www.", "data:"))):
-            raise SchemaError("SENSITIVE_ARTIFACT_URL")
+        elif isinstance(value, str):
+            if "://" in value or value.lower().startswith(("www.", "data:")):
+                raise SchemaError("SENSITIVE_ARTIFACT_URL")
+            if "canary" in value.lower():
+                raise SchemaError("SENSITIVE_ARTIFACT_CONTENT")
     check(report)
+    _validate_report_schema(report)
 
 
 def _diff(report):
@@ -693,6 +890,11 @@ def write_staged_artifacts(report, destination):
         "efficiency": copy.deepcopy(report["efficiency"]),
         "budgets": copy.deepcopy(report["budgets"]),
     }
+    _closed(evidence, EVIDENCE_FIELDS)
+    _validate_evaluation_schema(
+        evidence["arms"], evidence["sample_size"], evidence["gates"],
+        evidence["efficiency"], evidence["budgets"],
+    )
     limitations = "# Limitations\n\n" + "\n".join("- " + item for item in LIMITATIONS) + "\n- This uninstalled proposal requires human promotion; it is not an approval.\n"
     rollback = (
         "# Rollback\n\nThe candidate was never installed. Discard this uninstalled experiment directory. "

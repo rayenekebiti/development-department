@@ -1,5 +1,6 @@
 """Sanitized adapters at the canonical verification and token boundaries."""
 import copy
+import re
 
 from optimize.schemas import (
     SchemaError,
@@ -23,6 +24,9 @@ FINAL_FIELDS = (
     "version", "record_type", "id", "created_at", "evidence", "ci_required", "ci",
     "root", "head", "tree_hash", "clean",
 )
+HEX_32 = re.compile(r"^[0-9a-f]{32}$")
+HEX_40 = re.compile(r"^[0-9a-f]{40}$")
+HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _sensitive_string(value):
@@ -37,9 +41,27 @@ def _exit_code(value):
 
 
 def _identity(value):
-    if not isinstance(value, str) or not value or len(value) > 256 or "://" in value or "\x00" in value:
+    if (
+        not isinstance(value, str) or not value or len(value) > 256
+        or "://" in value or value.lower().startswith(("www.", "data:"))
+        or "\x00" in value
+    ):
         raise SchemaError("INVALID_VERIFICATION_IDENTITY")
     return value
+
+
+def _hex_identity(value, pattern):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise SchemaError("INVALID_VERIFICATION_IDENTITY")
+    return value
+
+
+def _verification_id(value):
+    return _hex_identity(value, HEX_32)
+
+
+def _commit(value):
+    return _hex_identity(value, HEX_40)
 
 
 def _common(record):
@@ -48,8 +70,8 @@ def _common(record):
     if not isinstance(record["clean"], bool):
         raise SchemaError("INVALID_VERIFICATION_RECORD")
     return {
-        "head": _identity(record["head"]),
-        "tree_hash": _identity(record["tree_hash"]),
+        "head": _commit(record["head"]),
+        "tree_hash": _hex_identity(record["tree_hash"], HEX_64),
         "clean": record["clean"],
     }
 
@@ -60,7 +82,7 @@ def _ci_fragment(value, required, head):
     _exact_keys(value, ("repository", "sha", "verified_at", "check_runs", "combined_status"))
     _sensitive_string(value["repository"])
     _safe_string(value["verified_at"])
-    sha = _identity(value["sha"])
+    sha = _commit(value["sha"])
     if sha != head:
         raise SchemaError("CI_COMMIT_MISMATCH")
     if value["combined_status"] is not None:
@@ -101,7 +123,7 @@ def verification_to_fragment(record):
         result.update({
             "schema": "verification-fragment/v1",
             "record_type": "check",
-            "evidence_id": _identifier(record["id"]),
+            "evidence_id": _verification_id(record["id"]),
             "kind": record["kind"],
             "started_at": _safe_string(record["started_at"]),
             "finished_at": _safe_string(record["finished_at"]),
@@ -120,7 +142,7 @@ def verification_to_fragment(record):
         evidence = record["evidence"]
         if not isinstance(evidence, list):
             raise SchemaError("INVALID_VERIFICATION_RECORD")
-        evidence_ids = [_identifier(item) for item in evidence]
+        evidence_ids = [_verification_id(item) for item in evidence]
         if len(set(evidence_ids)) != len(evidence_ids):
             raise SchemaError("DUPLICATE_EVIDENCE_ID")
         result.update({

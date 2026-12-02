@@ -84,8 +84,11 @@ def _sum_or_unknown(values):
     return sum(values)
 
 
-def _group_summary(group_runs, primary_by_run, pricing):
-    complete = all(primary_by_run.get(run["run_id"]) for run in group_runs)
+def _group_summary(group_runs, primary_by_run, pricing, missing_usage=()):
+    complete = all(
+        run["run_id"] not in missing_usage and primary_by_run.get(run["run_id"])
+        for run in group_runs
+    )
     tokens = _empty_tokens()
     if complete:
         for run in group_runs:
@@ -123,15 +126,13 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
     for record in canonical_usage:
         if record["run_id"] not in by_id:
             _fail("CROSS_RUN_USAGE_REFERENCE")
-        declared = by_id[record["run_id"]]["usage_ids"]
+        run = by_id[record["run_id"]]
+        declared = run["usage_ids"]
         if declared and record["usage_id"] not in declared:
             _fail("UNDECLARED_USAGE_LINKAGE")
+        if record["scope"] == "agent" and record["agent"] not in run["agents"]:
+            _fail("INVALID_AGENT_ATTRIBUTION")
         linked[record["run_id"]].append(record)
-    for run in canonical_runs:
-        actual = {record["usage_id"] for record in linked[run["run_id"]]}
-        if set(run["usage_ids"]) - actual:
-            # Declared but absent records are missing measurements, not zero usage.
-            continue
     pricing = None
     for record in canonical_usage:
         if pricing is None:
@@ -149,7 +150,12 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
         run_scope = [record for record in records if record["scope"] == "run"]
         primary_by_run[run_id] = run_scope or agent_by_run[run_id]
 
-    result = _group_summary(canonical_runs, primary_by_run, pricing)
+    missing_usage = {
+        run["run_id"] for run in canonical_runs
+        if not primary_by_run[run["run_id"]]
+        or set(run["usage_ids"]) - {record["usage_id"] for record in linked[run["run_id"]]}
+    }
+    result = _group_summary(canonical_runs, primary_by_run, pricing, missing_usage)
     result["label"] = "DERIVED"
     result["attempted_run_count"] = len(canonical_runs)
     result["outcome_counts"] = {
@@ -168,7 +174,7 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
         **_distribution(interventions), "total_human_interventions": _sum_or_unknown(interventions),
     }
     result["missing_data"] = {
-        "usage": sum(not primary_by_run[run_id] for run_id in run_ids),
+        "usage": len(missing_usage),
         "timing": sum(_is_missing(run["duration_ms"]) for run in canonical_runs),
         "retries": sum(_is_missing(run["retries"]) for run in canonical_runs),
         "human_interventions": sum(_is_missing(run["human_interventions"]) for run in canonical_runs),
@@ -258,7 +264,9 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
         ("rejected", [run for run in canonical_runs if run["outcome"] == "rejected"]),
         ("non_accepted", [run for run in canonical_runs if run["outcome"] != "accepted"]),
     ):
-        result["accepted_vs_rejected"][name] = _group_summary(selected, primary_by_run, pricing)
+        result["accepted_vs_rejected"][name] = _group_summary(
+            selected, primary_by_run, pricing, missing_usage,
+        )
 
     result["fact_labels"] = {
         "attempted_run_count": "OBSERVED",
