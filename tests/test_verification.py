@@ -165,13 +165,13 @@ class VerificationTest(RepositoryCase):
 
     def github_ci(self, runs, statuses, state="success"):
         def request(command, **_kwargs):
-            if command[:2] == ["gh", "repo"]:
-                return mock.Mock(stdout="example/repository\n")
             if "check-runs" in command[2]:
                 return mock.Mock(stdout=json.dumps({"check_runs": runs}))
             return mock.Mock(stdout=json.dumps({"state": state, "statuses": statuses}))
 
-        with mock.patch.object(verification.subprocess, "run", side_effect=request):
+        with mock.patch.object(verification, "git", return_value=mock.Mock(
+                stdout="https://github.com/example/repository.git\n")), mock.patch.object(
+                verification.subprocess, "run", side_effect=request):
             return verification.github_ci(str(self.repo), "a" * 40)
 
     def test_ci_rejects_only_neutral_or_skipped_results(self):
@@ -194,16 +194,16 @@ class VerificationTest(RepositoryCase):
         second = [{"name": "late-failure", "status": "completed", "conclusion": "failure"}]
 
         def request(command, **_kwargs):
-            if command[:2] == ["gh", "repo"]:
-                return mock.Mock(stdout="example/repository\n")
             if "check-runs" in command[2]:
                 payload = {"check_runs": second, "total_count": 101} if "page=2" in command[2] else {
                     "check_runs": first, "total_count": 101}
                 return mock.Mock(stdout=json.dumps(payload))
             return mock.Mock(stdout=json.dumps({"state": "success", "statuses": []}))
 
-        with mock.patch.object(verification.subprocess, "run", side_effect=request), \
-                self.assertRaisesRegex(verification.VerificationError, "late-failure"):
+        with mock.patch.object(verification, "git", return_value=mock.Mock(
+                stdout="git@github.com:example/repository.git\n")), mock.patch.object(
+                verification.subprocess, "run", side_effect=request), self.assertRaisesRegex(
+                verification.VerificationError, "late-failure"):
             verification.github_ci(str(self.repo), "a" * 40)
 
 

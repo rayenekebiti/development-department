@@ -173,9 +173,16 @@ def github_ci(root, head):
         return json.loads(result.stdout)
 
     try:
-        repo = subprocess.run(
-            ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-            cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+        # An explicit repository avoids `gh repo view` re-running git discovery. That discovery can
+        # fail for confined gh builds even though this process already has a readable worktree.
+        remote = git(root, "remote", "get-url", "origin").stdout.strip()
+        match = re.search(r"github\.com[:/]([^/]+)/([^/]+)/?$", remote)
+        if not match:
+            raise ValueError(f"origin is not a GitHub repository: {remote}")
+        name = match.group(2)
+        if name.endswith(".git"):
+            name = name[:-4]
+        repo = f"{match.group(1)}/{name}"
         runs = []
         page = 1
         while True:
