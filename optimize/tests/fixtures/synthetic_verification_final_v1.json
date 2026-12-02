@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "record_type": "final",
+  "id": "dddddddddddddddddddddddddddddddd",
+  "created_at": "2026-01-01T00:00:02+00:00",
+  "evidence": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+  "ci_required": true,
+  "ci": {
+    "repository": "synthetic/repository-canary",
+    "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "verified_at": "2026-01-01T00:00:02+00:00",
+    "check_runs": [
+      {
+        "name": "synthetic-ci-check-not-real-telemetry",
+        "conclusion": "success",
+        "url": "https://ci.invalid/synthetic-canary"
+      }
+    ],
+    "combined_status": "success"
+  },
+  "root": "/synthetic/root-canary",
+  "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "tree_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "clean": true
+}
