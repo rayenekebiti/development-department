@@ -5,6 +5,8 @@ model: opus
 effort: xhigh
 color: yellow
 disallowedTools: Agent
+isolation: worktree
+maxTurns: 35
 skills:
   - superpowers:test-driven-development
   - superpowers:verification-before-completion
@@ -46,9 +48,14 @@ come before speed. Use the provider's official SDK and current docs - APIs chang
 ## Process
 
 TDD: write the failing test for each rule above that applies (including the abuse cases: other user's id,
-replayed webhook, tampered amount, expired token), then implement until green. Run the full suite.
+replayed webhook, tampered amount, expired token), then implement until green. Run the full suite through
+`python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind test -- <command>` and keep the printed
+`EVIDENCE: <id>` line. Re-run it after any later edit.
 
-## Report
+## Isolation and report
 
-Files changed, which flows are covered by tests, the env vars needed (names only), and anything you
-recommend `security-reviewer` look at. Never include secret values.
+Work only in your assigned temporary worktree. After verification, commit only your assigned files on
+its temporary branch. Never push or edit the parent's checkout.
+
+Report files changed, flows covered by tests, env var names (never values), every `EVIDENCE: <id>` line,
+`WORKTREE: <path>`, `COMMIT: <sha>`, and anything you recommend `security-reviewer` look at.

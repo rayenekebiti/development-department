@@ -1,4 +1,6 @@
-
 .venv/
+.claude/worktrees/
 improve/runs/
 improve/*.log
+__pycache__/
+*.pyc

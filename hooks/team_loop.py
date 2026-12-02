@@ -1,41 +1,54 @@
 #!/usr/bin/env python3
-"""Auto-continue loop for team-lead, driven by the STATUS line it ends each turn with.
+"""Auto-continue loop with bounded autonomy and machine-checked completion.
 
-  stop   (Stop hook)              STATUS: IN PROGRESS -> keep working, without waiting for the user.
-                                  STATUS: NEEDS YOU / BLOCKED / VERIFIED -> stop and let the user read it.
-                                  No STATUS line -> do nothing (every other session is unaffected).
-  reset  (UserPromptSubmit hook)  A user message resets the loop's counters.
+  stop   (Stop hook)              IN PROGRESS -> continue within turn/time budgets.
+                                  VERIFIED -> require a valid FINALIZED execution record.
+                                  NEEDS YOU / BLOCKED -> stop for the operator.
+  reset  (UserPromptSubmit hook)  A user message resets the counters and clock.
 
-Safety: stops after TEAM_LOOP_MAX automatic continues in a row (default 40), and when the same
-"next:" step comes up 4 times in a row (no progress). No model calls.
+Set TEAM_LOOP_MAX (default 12), TEAM_LOOP_MAX_MINUTES (default 60), and TEAM_REQUIRE_CI=1 to make
+completion require successful GitHub checks on the exact final HEAD. No model calls.
 """
 import json
 import os
 import re
 import sys
+import time
 
-MAX = int(os.environ.get("TEAM_LOOP_MAX", "40"))
-STATE_DIR = os.path.join(os.path.expanduser("~"), ".claude", "hooks-state", "team-loop")
+import verification
+
+MAX = int(os.environ.get("TEAM_LOOP_MAX", "12"))
+MAX_MINUTES = int(os.environ.get("TEAM_LOOP_MAX_MINUTES", "60"))
+REQUIRE_CI = os.environ.get("TEAM_REQUIRE_CI", "").lower() in {"1", "true", "yes", "on"}
 STATUS = re.compile(r"STATUS:\s*\**\s*(VERIFIED|IN PROGRESS|NEEDS YOU|BLOCKED)\b[\s\-–—:]*(.*)", re.I)
+
+
+def state_dir():
+    return os.path.abspath(os.path.expanduser(os.environ.get(
+        "TEAM_LOOP_STATE_DIR", "~/.claude/hooks-state/team-loop")))
 
 
 def state_path(session):
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session or "unknown")
-    return os.path.join(STATE_DIR, safe + ".json")
+    return os.path.join(state_dir(), safe + ".json")
 
 
 def load(session):
     try:
-        with open(state_path(session)) as f:
-            return json.load(f)
+        with open(state_path(session), encoding="utf-8") as f:
+            state = json.load(f)
+        state.setdefault("started_at", time.time())
+        return state
     except Exception:
-        return {"count": 0, "last_next": "", "repeats": 0}
+        return {"count": 0, "last_next": "", "repeats": 0, "started_at": time.time()}
 
 
-def save(session, st):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    with open(state_path(session), "w") as f:
-        json.dump(st, f)
+def save(session, state):
+    os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+    temporary = state_path(session) + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(temporary, state_path(session))
 
 
 def clear(session):
@@ -69,6 +82,37 @@ def last_text_from_transcript(path):
     return ""
 
 
+def pause(session, message):
+    clear(session)
+    print(json.dumps({"systemMessage": message + " Reply to let it keep going."}))
+
+
+def continue_work(session, next_step, error=None):
+    state = load(session)
+    state["count"] += 1
+    state["repeats"] = state["repeats"] + 1 if next_step and next_step == state["last_next"] else 0
+    state["last_next"] = next_step
+    if state["count"] > MAX:
+        pause(session, f"Team loop paused after {MAX} automatic continues.")
+        return
+    if time.time() - state["started_at"] > MAX_MINUTES * 60:
+        pause(session, f"Team loop paused after {MAX_MINUTES} minutes of automatic work.")
+        return
+    if state["repeats"] >= 3:
+        pause(session, "Team loop paused: the same next step came up 4 times in a row without progress "
+                       f"({next_step[:120]}). Reply to steer it.")
+        return
+    save(session, state)
+    prefix = f"Completion rejected: {error} " if error else ""
+    print(json.dumps({
+        "decision": "block",
+        "reason": prefix + f"Team loop (auto-continue {state['count']}/{MAX}): keep going with: "
+                  f"{next_step or 'the next step'}. Don't wait for the user. If you need a decision, "
+                  "use AskUserQuestion; if the user must act outside the chat, end with STATUS: NEEDS YOU. "
+                  "End every turn with a STATUS line.",
+    }))
+
+
 def on_stop(event):
     session = event.get("session_id", "")
     msg = event.get("last_assistant_message")
@@ -81,34 +125,21 @@ def on_stop(event):
         return
     status, rest = matches[-1]
     status = status.upper()
+    next_step = re.sub(r"^\s*next\s*:\s*", "", rest.strip(), flags=re.I).strip("* ")[:300]
+
+    if status == "VERIFIED":
+        try:
+            verification.validate_final_message(msg, event.get("cwd") or ".", REQUIRE_CI)
+        except verification.VerificationError as exc:
+            continue_work(session, "replace the unsupported VERIFIED claim with valid execution evidence",
+                          error=str(exc))
+            return
+        clear(session)
+        return
     if status != "IN PROGRESS":
         clear(session)
         return
-
-    nxt = re.sub(r"^\s*next\s*:\s*", "", rest.strip(), flags=re.I).strip("* ")[:300]
-    st = load(session)
-    st["count"] += 1
-    st["repeats"] = st["repeats"] + 1 if nxt and nxt == st["last_next"] else 0
-    st["last_next"] = nxt
-
-    if st["count"] > MAX:
-        clear(session)
-        print(json.dumps({"systemMessage": f"Team loop paused after {MAX} automatic continues. "
-                                           "Reply to let it keep going."}))
-        return
-    if st["repeats"] >= 3:
-        clear(session)
-        print(json.dumps({"systemMessage": "Team loop paused: the same next step came up 4 times in a row "
-                                           f"without progress ({nxt[:120]}). Reply to steer it."}))
-        return
-
-    save(session, st)
-    print(json.dumps({
-        "decision": "block",
-        "reason": f"Team loop (auto-continue {st['count']}/{MAX}): keep going with: {nxt or 'the next step'}. "
-                  "Don't wait for the user. If you need a decision, use AskUserQuestion; if the user must "
-                  "act outside the chat, end with STATUS: NEEDS YOU. End every turn with a STATUS line.",
-    }))
+    continue_work(session, next_step)
 
 
 def main():

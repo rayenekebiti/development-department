@@ -58,6 +58,12 @@ if os.path.exists(settings_path):
     with open(settings_path) as f:
         settings = json.load(f)
 
+# Isolated agents must start from the latest integrated commit, not the remote default branch.
+worktree = settings.setdefault("worktree", {})
+if worktree.get("baseRef") != "head":
+    worktree["baseRef"] = "head"
+    print("    set worktree.baseRef=head so agents inherit integrated work")
+
 def key(cmd):  # "team_loop.py stop" -> same entry whatever the install path
     m = re.search(r"/\.claude/hooks/team/(\S+\.py)\"?(.*)", cmd)
     return (m.group(1), m.group(2).strip()) if m else (cmd, "")

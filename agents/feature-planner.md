@@ -5,6 +5,7 @@ model: opus
 effort: high
 color: purple
 disallowedTools: NotebookEdit
+maxTurns: 25
 skills:
   - superpowers:brainstorming
   - superpowers:writing-plans

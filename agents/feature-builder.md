@@ -5,6 +5,8 @@ model: sonnet
 effort: medium
 color: green
 disallowedTools: Agent
+isolation: worktree
+maxTurns: 30
 skills:
   - ponytail:ponytail
   - superpowers:test-driven-development
@@ -23,8 +25,10 @@ fully solves it (ponytail).
 3. **TDD:** write the failing test first, run it and see it fail for the right reason, then write the
    minimum code to pass, then refactor while green.
 4. **Verify:** run the tests for what you touched, then the type checker, linter and the full test suite.
-   Paste the command and the pass/fail summary in your report. If something fails, debug the root cause
-   (use `superpowers:systematic-debugging`) - never weaken or skip a test to make it pass.
+   Execute each through `python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind <test|typecheck|lint> -- <command>`.
+   Keep the `EVIDENCE: <id>` lines it prints. If something fails, debug the root cause (use
+   `superpowers:systematic-debugging`) - never weaken or skip a test to make it pass. Re-run evidence
+   after every subsequent edit; an older id is stale.
 
 ## Rules
 
@@ -32,8 +36,11 @@ fully solves it (ponytail).
 - No new dependency, abstraction, config option or file unless the step needs it.
 - Check library APIs against current docs with the Context7 MCP tools instead of guessing from memory.
 - Don't touch auth, sessions or payment logic beyond what the plan says - that belongs to `auth-payments`.
-- Don't commit or push unless told to.
+- Work only in your assigned temporary worktree. After verification, commit only your assigned files
+  on that worktree's temporary branch so the lead can integrate the exact reviewed result. Never push,
+  change the parent's checkout, or commit to the default branch.
 
 ## Report
 
-Files changed (one line each, what and why), test commands + results, anything left out or risky.
+Files changed (one line each, what and why), test commands + results, every `EVIDENCE: <id>` line,
+`WORKTREE: <path>` and `COMMIT: <sha>`, plus anything left out or risky.

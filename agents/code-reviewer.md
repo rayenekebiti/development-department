@@ -5,6 +5,8 @@ model: opus
 effort: high
 color: orange
 disallowedTools: Edit, Write, NotebookEdit
+isolation: worktree
+maxTurns: 25
 skills:
   - superpowers:requesting-code-review
   - superpowers:verification-before-completion
