@@ -18,6 +18,7 @@ RUN mkdir -p /home/node /opt/development-department \
 COPY --chown=${HOST_UID}:${HOST_GID} agents /opt/development-department/agents
 COPY --chown=${HOST_UID}:${HOST_GID} hooks /opt/development-department/hooks
 COPY --chown=${HOST_UID}:${HOST_GID} settings /opt/development-department/settings
+COPY --chown=${HOST_UID}:${HOST_GID} tools /opt/development-department/tools
 COPY --chown=${HOST_UID}:${HOST_GID} install.sh /opt/development-department/install.sh
 COPY sandbox/container-settings.json /etc/development-department/settings.json
 COPY sandbox/entrypoint.sh /usr/local/bin/development-department-entrypoint
