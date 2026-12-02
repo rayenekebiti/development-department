@@ -1,0 +1,23 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell syntax
+        run: bash -n install.sh sandbox/run.sh sandbox/entrypoint.sh
+      - name: Compile Python
+        run: python3 -m compileall -q hooks improve tests
+      - name: Test hooks and verification
+        run: python3 -m unittest discover -s tests -v
+      - name: Test prompt improvement
+        run: python3 -m unittest discover -s improve -v

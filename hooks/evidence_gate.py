@@ -1,31 +1,51 @@
 #!/usr/bin/env python3
-"""SubagentStop hook for the agents that change code.
+"""SubagentStop gate backed by execution records, not claims in the agent's prose.
 
-If the agent's final report shows no sign that tests, checks or a browser verification ran, send it
-back once to run them and paste the result. No model call. `stop_hook_active` guarantees one retry
-at most, so it can never loop.
+Coding agents finish with one or more ``EVIDENCE: <id>`` lines emitted by ``verification.py run``.
+The gate reruns the worktree fingerprint and rejects missing, failed, foreign, or stale evidence.
+A structured ``VERIFICATION BLOCKED: <reason>`` line may end the subagent, but the lead still
+cannot finalize without real passing evidence. Retries are validated exactly like first stops.
 """
 import json
+import os
 import re
 import sys
 
-EVIDENCE = re.compile(
-    r"\b(\d+\s+(tests?|specs?|examples?|checks?)\s+(passed|passing|failed|ok)"
-    r"|(passed|failed|passing|failing)\b.*\b(tests?|specs?)"
-    r"|tests?\s+(pass|passed|fail|failed|ok|green|red)"
-    r"|exit(ed)?\s+(code\s+)?\d|PASS\b|FAIL\b|✓|✔|✗|❌"
-    r"|pytest|jest|vitest|mocha|playwright\s+test|cargo\s+test|go\s+test|npm\s+(run\s+)?test|pnpm\s+test"
-    r"|yarn\s+test|bun\s+test|rspec|phpunit|dotnet\s+test|mvn\s+test|gradle\s+test|ctest"
-    r"|tsc\b|eslint|ruff|mypy|pyright|clippy|typecheck|type[- ]check|build\s+(passed|succeeded|ok)"
-    r"|screenshots?\s+(at|of|taken)|\b(375|768|1440)\s?px)",
-    re.IGNORECASE,
-)
-# The agent stopped on purpose and said why (blocked, question, nothing to run).
-EXPLAINED = re.compile(
-    r"\b(couldn'?t|could not|can'?t|cannot|unable to)\s+(run|execute)|no tests? (exist|found|to run)"
-    r"|not run|didn'?t run|did not run|blocked|need(s)? (your|a) (decision|answer)|question",
-    re.IGNORECASE,
-)
+import verification
+
+BLOCKER = re.compile(r"^\s*VERIFICATION BLOCKED:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+WORKTREE = re.compile(r"^\s*WORKTREE:\s*(.+?)\s*$", re.MULTILINE)
+REQUIRED_KIND = {
+    "feature-builder": {"test"},
+    "auth-payments": {"test"},
+    "test-writer": {"test"},
+    "frontend-ux": {"test", "build", "check"},
+    "boilerplate-renamer": {"test", "build", "check"},
+}
+
+
+def validate_event(event):
+    msg = event.get("last_assistant_message") or ""
+    if isinstance(msg, (list, dict)):
+        msg = json.dumps(msg)
+    ids = verification.EVIDENCE.findall(msg)
+    if not ids:
+        raise verification.VerificationError(
+            "No execution evidence was reported. Run each check with `python3 -I "
+            "$HOME/.claude/hooks/team/verification.py run --kind test -- <command>` and end with "
+            "the EVIDENCE lines it prints and a WORKTREE: <absolute path> line. Prose such as "
+            "'tests passed' is not evidence.")
+    worktrees = WORKTREE.findall(msg)
+    if len(worktrees) != 1 or not os.path.isabs(worktrees[0]):
+        raise verification.VerificationError(
+            "Report exactly one `WORKTREE: <absolute path>` line for the isolated agent checkout.")
+    current = verification.snapshot(worktrees[0])
+    records = verification.validate_checks(ids, current)
+    required = REQUIRED_KIND.get(event.get("agent_type"), set())
+    if required and not any(r.get("kind") in required for r in records):
+        raise verification.VerificationError(
+            f"This role requires a recorded { '/'.join(sorted(required)) } check on the final files.")
+    return records
 
 
 def main():
@@ -33,18 +53,22 @@ def main():
         event = json.load(sys.stdin)
     except Exception:
         return 0
-    if event.get("stop_hook_active"):
-        return 0
     msg = event.get("last_assistant_message") or ""
-    if isinstance(msg, (list, dict)):
-        msg = json.dumps(msg)
-    if EVIDENCE.search(msg) or EXPLAINED.search(msg):
+    try:
+        validate_event(event)
         return 0
+    except verification.VerificationError as exc:
+        # A structured, reason-bearing blocker may return to the lead. It is not acceptance:
+        # finalization still needs actual passing checks on the integrated result.
+        blocker = BLOCKER.search(str(msg)) if not verification.EVIDENCE.search(str(msg)) else None
+        if blocker and len(blocker.group(1).strip()) >= 10:
+            return 0
+        reason = str(exc)
     print(json.dumps({
         "decision": "block",
-        "reason": "Your report shows no verification. Run the tests (and type checker/linter, or the "
-                  "browser check for UI work) for what you changed, then end with the commands and their "
-                  "pass/fail summary. If you couldn't run them, say why in one line and stop.",
+        "reason": reason + " If execution is genuinely impossible, end with "
+                           "`VERIFICATION BLOCKED: <specific reason>` instead of claiming verification; "
+                           "the team-lead cannot mark the work VERIFIED.",
     }))
     return 0
 

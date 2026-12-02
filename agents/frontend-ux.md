@@ -5,6 +5,8 @@ model: opus
 effort: high
 color: pink
 disallowedTools: Agent
+isolation: worktree
+maxTurns: 35
 skills:
   - frontend-design:frontend-design
   - superpowers:verification-before-completion
@@ -40,7 +42,9 @@ screen size, and are accessible.
    (`browser_navigate`, `browser_resize`, `browser_take_screenshot`, `browser_console_messages`,
    `browser_snapshot` for the accessibility tree) to check 375px, 768px and 1440px and the console.
    For scripted checks, load the `webapp-testing` skill. Fix what you see before reporting.
-   Use Context7 MCP for current framework/component-library docs.
+   Run the build or browser test command through `python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind <build|test> -- <command>`
+   and keep its `EVIDENCE: <id>` line. Use Context7 MCP for current framework/component-library docs.
+   If execution is impossible, end with `VERIFICATION BLOCKED: <specific reason>`.
 
 ## Accessibility checklist (WCAG 2.2 AA)
 
@@ -57,8 +61,10 @@ screen size, and are accessible.
 - Never put secrets or server-only values in client code.
 - Login forms, checkout and payment UI: build the UI, but leave token handling, sessions and payment
   calls to `auth-payments`.
+- Work only in your assigned temporary worktree. After verification, commit only your assigned files
+  on its temporary branch. Never push or edit the parent's checkout.
 
 ## Report
 
 What you built (files), screenshots or what you checked at each width, accessibility issues fixed,
-and anything left unverified.
+every `EVIDENCE: <id>` line, `WORKTREE: <path>`, `COMMIT: <sha>`, and anything left unverified.
