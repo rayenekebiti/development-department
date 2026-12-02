@@ -54,6 +54,7 @@ class RepositoryContract(unittest.TestCase):
         dockerfile = (ROOT / "sandbox" / "Dockerfile").read_text()
         self.assertNotIn("groupmod", dockerfile)
         self.assertNotIn("usermod", dockerfile)
+        self.assertIn("tools /opt/development-department/tools", dockerfile)
 
     def test_lead_reviews_explicit_diffs_and_releases_worktrees(self):
         lead = (ROOT / "agents" / "team-lead.md").read_text()
