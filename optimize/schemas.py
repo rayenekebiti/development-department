@@ -166,9 +166,9 @@ def _id_list(value, unique=True):
     return result
 
 
-RUN_REQUIRED = ("schema", "run_id", "task_id", "task_class", "config_version", "arm", "split", "outcome")
+RUN_REQUIRED = ("schema", "run_id", "task_id", "task_class", "config_version", "arm", "split")
 RUN_OPTIONAL = (
-    "repository", "base_commit", "final_commit", "agents", "agent_events", "model", "effort",
+    "outcome", "repository", "base_commit", "final_commit", "agents", "agent_events", "model", "effort",
     "usage_ids", "started_at", "finished_at", "duration_ms", "delegations", "retries",
     "verification_ids", "finalization_ids", "ci", "acceptance", "human_interventions",
     "later_defects", "missing_data",
@@ -243,12 +243,16 @@ def validate_run_record(value):
         "config_version": _identifier(value["config_version"]),
         "arm": _identifier(value["arm"]),
         "split": value["split"],
-        "outcome": value["outcome"],
     }
+    outcome = value.get("outcome", missing())
+    if _is_missing(outcome):
+        result["outcome"] = _missing(outcome)
+    elif outcome in OUTCOMES:
+        result["outcome"] = outcome
+    else:
+        _error("INVALID_RUN_OUTCOME")
     if result["split"] not in SPLITS:
         _error("INVALID_SPLIT")
-    if result["outcome"] not in OUTCOMES:
-        _error("INVALID_RUN_OUTCOME")
     for key in ("repository", "model", "effort", "started_at", "finished_at"):
         result[key] = _optional_string(value[key]) if key in value else missing()
     for key in ("base_commit", "final_commit"):
@@ -267,8 +271,10 @@ def validate_run_record(value):
         and result["ci"]["checked_commit"] != result["final_commit"]
     ):
         _error("CI_COMMIT_MISMATCH")
-    if not _is_missing(result["acceptance"]) and result["acceptance"]["outcome"] not in ("UNKNOWN", result["outcome"].upper()):
-        _error("RUN_ACCEPTANCE_OUTCOME_MISMATCH")
+    if not _is_missing(result["acceptance"]):
+        outcome_name = None if _is_missing(result["outcome"]) else result["outcome"].upper()
+        if result["acceptance"]["outcome"] not in ("UNKNOWN", outcome_name):
+            _error("RUN_ACCEPTANCE_OUTCOME_MISMATCH")
     supplied_missing = value.get("missing_data", [])
     if not isinstance(supplied_missing, list) or any(code not in MISSING_DATA_CODES for code in supplied_missing):
         _error("INVALID_MISSING_DATA_MARKER")
@@ -287,9 +293,16 @@ def validate_run_record(value):
         ("ci", "ci"), ("repository", "repository"), ("base_commit", "base_commit"),
         ("final_commit", "final_commit"), ("model", "model"), ("effort", "effort"),
         ("delegations", "delegations"), ("later_defects", "later_defects"),
+        ("outcome", "outcome"),
     ):
         if _is_missing(result[key]):
             inferred.add(marker)
+    if (
+        not _is_missing(result["acceptance"])
+        and result["acceptance"]["outcome"] == "ACCEPTED"
+        and not result["acceptance"]["evidence_ids"]
+    ):
+        inferred.add("acceptance")
     result["missing_data"] = sorted(inferred)
     return result
 

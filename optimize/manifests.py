@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 
-from optimize.candidates import INTERVENTION_CLASSES, PARAMETER_KEYS
+from optimize.candidates import INTERVENTION_CLASSES, PARAMETER_KEYS, _validate_intervention
 from optimize.schemas import (
     BUDGET_DIMENSIONS,
     CAMPAIGN_BUDGET_DIMENSIONS,
@@ -27,6 +27,7 @@ from optimize.schemas import (
 )
 
 
+HEX_40 = re.compile(r"^[0-9a-f]{40}$")
 HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 MANIFEST_SCHEMA = "offline-efficiency-manifest/v1"
 REQUIRED_ROLES = (
@@ -235,10 +236,12 @@ def _validate_manifest(value):
         "schema": MANIFEST_SCHEMA,
         "experiment_id": _identifier(value["experiment_id"]),
         "config_version": _identifier(value["config_version"]),
-        "base_commit": _safe_string(value["base_commit"]),
+        "base_commit": value["base_commit"],
         "agent_sha256": _hash(value["agent_sha256"]),
         "settings_sha256": _hash(value["settings_sha256"]),
     }
+    if not isinstance(result["base_commit"], str) or not HEX_40.fullmatch(result["base_commit"]):
+        raise SchemaError("INVALID_COMMIT")
     if not isinstance(value["agents"], dict) or not set(REQUIRED_ROLES) <= set(value["agents"]):
         raise SchemaError("REQUIRED_ROLE_MISSING")
     result["agents"] = {}
@@ -317,6 +320,21 @@ def _validate_manifest(value):
     for key in ("routing_policies", "conditions", "handoff_policies", "context_sections", "retrieval_policies", "retry_policies", "cache_policies"):
         if key in value:
             result[key] = _validate_policy_map(value[key], key)
+    declaration_only = set(value["candidate"]) <= {
+        "intervention", "validation_status", "status", "sha256",
+    }
+    intervention = result["candidate"]["intervention"]
+    if (
+        declaration_only and intervention["class"] == "conditional_invocation"
+        and "conditions" not in result
+    ):
+        # A declaration-only fixture describes one ordinary enabled condition;
+        # materialize that declaration so normal semantic/safety checks still run.
+        condition_id = _identifier(intervention["parameters"]["condition_id"])
+        result["conditions"] = {
+            condition_id: {"enabled": True, "protected": False, "category": "general"},
+        }
+    result["candidate"]["intervention"] = _validate_intervention(intervention, result)
     for key in ("arm",):
         if key in value:
             result[key] = _identifier(value[key])

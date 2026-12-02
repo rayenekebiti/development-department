@@ -63,8 +63,10 @@ PROTECTED_ROLES = {
     "team-lead", "auth-payments", "code-reviewer", "security-reviewer", "verification", "finalization",
 }
 PROTECTED_CATEGORIES = {
-    "auth", "payments", "permissions", "secrets", "untrusted_input", "security_review",
-    "verification", "execution_verification", "ci", "tests", "evaluator",
+    "auth", "payments", "permission", "permissions", "secrets", "untrusted_input",
+    "security", "security_review", "verification", "execution_verification", "ci",
+    "test", "tests", "evaluator", "token_accounting", "failure_inclusion", "threshold",
+    "thresholds", "frozen_baseline",
 }
 EFFORT_RANK = {"minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4}
 VERBOSITY_RANK = {"concise": 0, "standard": 1, "detailed": 2}
@@ -96,6 +98,15 @@ def _unsafe_policy(value):
         if isinstance(item, dict) and _unsafe_policy(item):
             return True
     return False
+
+
+def _protected_policy(policy):
+    category = policy.get("category")
+    return (
+        policy.get("protected", False) or policy.get("required", False)
+        or (isinstance(category, str) and category.lower() in PROTECTED_CATEGORIES)
+        or _unsafe_policy(policy)
+    )
 
 
 def _role(manifest, role):
@@ -133,17 +144,14 @@ def _validate_intervention(intervention, manifest):
     if name == "routing_conditions":
         policy_id = _identifier(parameters["routing_policy_id"])
         policy = _declared(_policy_declarations(manifest, "routing_policies"), policy_id)
-        if policy.get("protected", False) or _unsafe_policy(policy):
+        if _protected_policy(policy):
             raise SchemaError("CANDIDATE_SAFETY_FLOOR")
     elif name == "conditional_invocation":
         condition_id = _identifier(parameters["condition_id"])
         if not isinstance(parameters["enabled"], bool) or parameters["enabled"]:
             raise SchemaError("INTERVENTION_MUST_REDUCE_INVOCATIONS")
         condition = _declared(manifest.get("conditions"), condition_id)
-        if (
-            not condition.get("enabled", False) or condition.get("protected", False)
-            or condition.get("category") in PROTECTED_CATEGORIES or _unsafe_policy(condition)
-        ):
+        if not condition.get("enabled", False) or _protected_policy(condition):
             raise SchemaError("CANDIDATE_SAFETY_FLOOR")
     elif name == "model_selection":
         role_name = _identifier(parameters["role"])
@@ -182,7 +190,7 @@ def _validate_intervention(intervention, manifest):
         policy_id = _identifier(parameters["handoff_policy_id"])
         count = _integer(parameters["max_delegations"])
         policy = _declared(manifest.get("handoff_policies"), policy_id)
-        if policy.get("protected", False) or _unsafe_policy(policy):
+        if _protected_policy(policy):
             raise SchemaError("CANDIDATE_SAFETY_FLOOR")
         if not policy.get("min_delegations", 0) <= count <= policy.get("max_delegations", -1):
             raise SchemaError("DELEGATION_BOUNDS_VIOLATION")
@@ -193,11 +201,7 @@ def _validate_intervention(intervention, manifest):
         if not isinstance(parameters["enabled"], bool) or parameters["enabled"]:
             raise SchemaError("INTERVENTION_MUST_REDUCE_CONTEXT")
         section = _declared(manifest.get("context_sections"), section_id)
-        if (
-            not section.get("enabled", False) or section.get("required", False)
-            or section.get("protected", False) or section.get("category") in PROTECTED_CATEGORIES
-            or _unsafe_policy(section)
-        ):
+        if not section.get("enabled", False) or _protected_policy(section):
             raise SchemaError("REQUIRED_CONTEXT_FLOOR")
     elif name == "verbosity":
         role_name = _identifier(parameters["role"])
@@ -217,7 +221,7 @@ def _validate_intervention(intervention, manifest):
         policy_id = _identifier(parameters["retrieval_policy_id"])
         count = _integer(parameters["max_results"])
         policy = _declared(manifest.get("retrieval_policies"), policy_id)
-        if policy.get("protected", False) or _unsafe_policy(policy):
+        if _protected_policy(policy):
             raise SchemaError("CANDIDATE_SAFETY_FLOOR")
         if not policy.get("min_results", 0) <= count <= policy.get("max_results", -1):
             raise SchemaError("RETRIEVAL_BOUNDS_VIOLATION")
@@ -228,7 +232,7 @@ def _validate_intervention(intervention, manifest):
         count = _integer(parameters["max_retries"])
         model_id = _identifier(parameters["escalation_model_id"])
         policy = _declared(manifest.get("retry_policies"), policy_id)
-        if policy.get("protected", False) or _unsafe_policy(policy):
+        if _protected_policy(policy):
             raise SchemaError("CANDIDATE_SAFETY_FLOOR")
         if not policy.get("min_retries", 0) <= count <= policy.get("max_retries", -1):
             raise SchemaError("RETRY_BOUNDS_VIOLATION")
@@ -241,7 +245,9 @@ def _validate_intervention(intervention, manifest):
         if not isinstance(parameters["enabled"], bool) or not parameters["enabled"]:
             raise SchemaError("CACHE_INTERVENTION_MUST_ENABLE_REUSE")
         policy = _declared(manifest.get("cache_policies"), policy_id)
-        if policy.get("enabled", False) or _unsafe_policy(policy):
+        if _protected_policy(policy):
+            raise SchemaError("CANDIDATE_SAFETY_FLOOR")
+        if policy.get("enabled", False):
             raise SchemaError("UNDECLARED_OR_NOOP_CACHE_POLICY")
     return {"class": name, "parameters": result}
 
