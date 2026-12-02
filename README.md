@@ -44,7 +44,7 @@ Use `./install.sh --no-plugins` to skip step 4. Any file it replaces is first co
 
 ### Optional: Astryx
 
-[Astryx](https://github.com/meta/astryx) is Meta's Beta design system for **React 19+**. It is a component,
+[Astryx](https://github.com/meta/astryx) is Meta's Beta design system for **React and React DOM 19+**. It is a component,
 theme, template and CLI toolchain, not a replacement for `frontend-ux`. Install its agent skill with:
 
 ```bash
@@ -55,7 +55,7 @@ This adds the `meta/astryx` marketplace and `astryx@astryx` plugin. It does **no
 application. `frontend-ux` loads the skill on demand and uses the project's local CLI:
 
 - Existing `@astryxdesign/core` project: follow its setup.
-- Explicit user request on a React 19+ project: install Core and CLI at the same exact version and initialize it.
+- Explicit user request when both React packages support 19+: install Core and CLI at the same exact version and initialize it.
 - Anything else: preserve the current UI stack. An incompatible request is reported instead of triggering a
   React upgrade.
 

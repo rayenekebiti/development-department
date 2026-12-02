@@ -4,7 +4,7 @@
 Reads the nearest package.json and prints a JSON routing decision. This is a
 conservative package-spec check, not a semver resolver: an existing Astryx
 project always keeps its own setup, while a new adoption must explicitly show
-that its React dependency supports React 19 or later.
+that its React and React DOM dependencies support React 19 or later.
 """
 import argparse
 import json
@@ -40,27 +40,42 @@ def react_supports_19(spec):
         return not indirect
 
     for alternative in re.split(r"\s*\|\|\s*", value):
-        upper = re.search(r"<\s*(\d+)(?:\.\d+){0,2}", alternative)
-        if upper and int(upper.group(1)) <= 19:
+        hyphen = re.match(
+            r"^\s*v?(\d+)(?:\.\d+){0,2}\s+-\s+v?(\d+)(?:\.\d+){0,2}\s*$",
+            alternative,
+        )
+        if hyphen:
+            if int(hyphen.group(2)) >= 19:
+                return True
             continue
-        # A named 19+ major accepts it when no upper bound excludes it.
-        named = re.search(r"(?<![\d.])(19|[2-9]\d)(?=[.\sxX*]|$)", alternative)
+
+        upper = re.search(r"(<=?)\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", alternative)
+        if upper:
+            upper_version = tuple(int(part or 0) for part in upper.groups()[1:])
+            excludes_19 = upper_version <= (19, 0, 0) if upper.group(1) == "<" else upper_version < (19, 0, 0)
+            if excludes_19:
+                continue
+
+        # Anchor the major at the start so numeric prerelease/build parts do not count.
+        named = re.match(r"^\s*(?:\^|~|>=?|>|=)?\s*v?(19|[2-9]\d)(?=[.\sxX*]|$)", alternative)
         if named:
             return True
-        lower = re.search(r">=?\s*(\d+)(?:\.\d+){0,2}", alternative)
-        if lower and int(lower.group(1)) <= 19 and (not upper or int(upper.group(1)) > 19):
+        lower = re.search(r">=?\s*v?(\d+)(?:\.\d+){0,2}", alternative)
+        if lower and int(lower.group(1)) <= 19:
             return True
-        if not lower and upper and int(upper.group(1)) > 19:
+        if not lower and upper:
             return True
     return False
 
 
-def decision(route, use_astryx, reason, react=None):
+def decision(route, use_astryx, reason, react=None, react_dom=None):
     return {
         "route": route,
         "use_astryx": use_astryx,
         "react": react,
         "react_19_supported": react_supports_19(react),
+        "react_dom": react_dom,
+        "react_dom_19_supported": react_supports_19(react_dom),
         "reason": reason,
     }
 
@@ -82,13 +97,30 @@ def route_project(project, requested=False):
 
     deps = dependencies(manifest)
     react = deps.get("react")
+    react_dom = deps.get("react-dom")
     if CORE in deps:
-        return decision("existing", True, "The project already depends on @astryxdesign/core; follow its Astryx setup.", react)
+        return decision(
+            "existing", True,
+            "The project already depends on @astryxdesign/core; follow its Astryx setup.",
+            react, react_dom,
+        )
     if requested:
-        if react_supports_19(react):
-            return decision("requested", True, "Astryx was requested and the React dependency supports React 19 or later.", react)
-        return decision("blocked", False, "Astryx was requested, but React 19 or later could not be confirmed.", react)
-    return decision("preserve", False, "Astryx is neither installed nor requested; preserve the existing UI stack.", react)
+        if react_supports_19(react) and react_supports_19(react_dom):
+            return decision(
+                "requested", True,
+                "Astryx was requested and both React and React DOM support React 19 or later.",
+                react, react_dom,
+            )
+        return decision(
+            "blocked", False,
+            "Astryx was requested, but React 19+ compatibility for both react and react-dom could not be confirmed.",
+            react, react_dom,
+        )
+    return decision(
+        "preserve", False,
+        "Astryx is neither installed nor requested; preserve the existing UI stack.",
+        react, react_dom,
+    )
 
 
 def main():

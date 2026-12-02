@@ -14,12 +14,18 @@ SPEC.loader.exec_module(astryx_route)
 
 class ReactRanges(unittest.TestCase):
     def test_react_19_ranges(self):
-        for spec in ("19.0.0", "^19.1", "~20.0.0", ">=18 <20", ">18", ">18.0.0", "^18 || ^19", "workspace:^19", "*"):
+        for spec in (
+            "19.0.0", "^19.1", "~20.0.0", ">=18 <20", ">=18 <19.1", "<19.0.1", "<=19",
+            ">18", ">18.0.0", "^18 || ^19", "18 - 20", "workspace:^19", "*",
+        ):
             with self.subTest(spec=spec):
                 self.assertTrue(astryx_route.react_supports_19(spec))
 
     def test_older_or_unknown_ranges_do_not_authorize_adoption(self):
-        for spec in (None, "", "18.2.0", "^18.2", ">=16 <19", ">=16 <19.0.0", "workspace:*", "catalog:react"):
+        for spec in (
+            None, "", "18.2.0", "^18.2", ">=16 <19", ">=16 <19.0.0", "16 - 18",
+            "18.2.0-19", "18.2.0+19", "npm:react@18.2.0-19", "workspace:*", "catalog:react",
+        ):
             with self.subTest(spec=spec):
                 self.assertFalse(astryx_route.react_supports_19(spec))
 
@@ -47,6 +53,20 @@ class Routing(unittest.TestCase):
 
     def test_react_18_blocks_explicit_adoption(self):
         root = self.project({"dependencies": {"react": "^18.2.0"}})
+        result = astryx_route.route_project(root, requested=True)
+        self.assertEqual(result["route"], "blocked")
+        self.assertFalse(result["use_astryx"])
+
+    def test_mismatched_react_dom_blocks_explicit_adoption(self):
+        root = self.project({"dependencies": {"react": "^19.0.0", "react-dom": "^18.2.0"}})
+        result = astryx_route.route_project(root, requested=True)
+        self.assertEqual(result["route"], "blocked")
+        self.assertFalse(result["use_astryx"])
+        self.assertTrue(result["react_19_supported"])
+        self.assertFalse(result["react_dom_19_supported"])
+
+    def test_missing_react_dom_blocks_explicit_adoption(self):
+        root = self.project({"dependencies": {"react": "^19.0.0"}})
         result = astryx_route.route_project(root, requested=True)
         self.assertEqual(result["route"], "blocked")
         self.assertFalse(result["use_astryx"])
