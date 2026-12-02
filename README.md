@@ -60,7 +60,8 @@ application. `frontend-ux` loads the skill on demand and uses the project's loca
   React upgrade.
 
 The routing helper is installed even with `--no-plugins`; without the plugin, the agent follows the project's
-Astryx guide and CLI directly. To add the plugin without running the installer:
+Astryx guide and CLI directly. Compatibility checks use the local Node/npm semver parser without downloads;
+if it is unavailable, new adoption stays blocked. To add the plugin without running the installer:
 
 ```bash
 claude plugin marketplace add meta/astryx
