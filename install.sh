@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Installs the development-department agent team for Claude Code, at user scope (~/.claude).
 #
-#   ./install.sh               agents + hooks + settings + plugins
-#   ./install.sh --no-plugins  agents + hooks + settings only
+#   ./install.sh               agents + tools + hooks + settings + plugins
+#   ./install.sh --astryx      also install Meta's optional Astryx agent skill
+#   ./install.sh --no-plugins  agents + tools + hooks + settings only
 #
 # Safe to re-run. Anything it replaces is backed up to ~/.claude/backups/development-department-<time>/.
 set -euo pipefail
@@ -12,14 +13,20 @@ CLAUDE_DIR="$HOME/.claude"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 BACKUP="$CLAUDE_DIR/backups/development-department-$STAMP"
 WITH_PLUGINS=1
+WITH_ASTRYX=0
 
 for arg in "$@"; do
   case "$arg" in
     --no-plugins) WITH_PLUGINS=0 ;;
-    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+    --astryx) WITH_ASTRYX=1 ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
+if [ "$WITH_PLUGINS" = 0 ] && [ "$WITH_ASTRYX" = 1 ]; then
+  echo "--no-plugins and --astryx cannot be combined." >&2
+  exit 2
+fi
 
 command -v python3 >/dev/null || { echo "python3 is required (the hooks are Python 3, stdlib only)." >&2; exit 1; }
 if [ "$WITH_PLUGINS" = 1 ] && ! command -v claude >/dev/null; then
@@ -39,14 +46,18 @@ install_file() { # install_file <src> <dest>
   cp "$1" "$2"
 }
 
-echo "1/5 Agents -> $CLAUDE_DIR/agents/"
+echo "1/6 Agents -> $CLAUDE_DIR/agents/"
 for f in "$HERE"/agents/*.md; do install_file "$f" "$CLAUDE_DIR/agents/$(basename "$f")"; done
 
-echo "2/5 Hooks -> $CLAUDE_DIR/hooks/team/"
+echo "2/6 Tools -> $CLAUDE_DIR/tools/development-department/"
+for f in "$HERE"/tools/*.py; do install_file "$f" "$CLAUDE_DIR/tools/development-department/$(basename "$f")"; done
+chmod +x "$CLAUDE_DIR"/tools/development-department/*.py
+
+echo "3/6 Hooks -> $CLAUDE_DIR/hooks/team/"
 for f in "$HERE"/hooks/*.py; do install_file "$f" "$CLAUDE_DIR/hooks/team/$(basename "$f")"; done
 chmod +x "$CLAUDE_DIR"/hooks/team/*.py
 
-echo "3/5 Hook entries -> $CLAUDE_DIR/settings.json"
+echo "4/6 Hook entries -> $CLAUDE_DIR/settings.json"
 backup "$CLAUDE_DIR/settings.json"
 python3 -I - "$HERE/settings/settings-snippet.json" "$CLAUDE_DIR/settings.json" <<'PY'
 import json, os, re, sys
@@ -78,7 +89,7 @@ with open(settings_path, "w") as f:
 print(f"    added {added} hook group(s); existing ones left as they were")
 PY
 
-echo "4/5 Ponytail off by default (feature-builder still preloads it)"
+echo "5/6 Ponytail off by default (feature-builder still preloads it)"
 python3 -I - "$HOME/.config/ponytail/config.json" <<'PY'
 import json, os, sys
 path = sys.argv[1]
@@ -99,12 +110,15 @@ if [ -n "$CG" ]; then
 fi
 
 if [ "$WITH_PLUGINS" = 0 ]; then
-  echo "5/5 Plugins skipped (--no-plugins). See README.md for the list."
+  echo "6/6 Plugins skipped (--no-plugins). See README.md for the list."
 else
-  echo "5/5 Plugin marketplaces and plugins"
+  echo "6/6 Plugin marketplaces and plugins"
   for m in anthropics/claude-plugins-official trailofbits/skills DietrichGebert/ponytail karanb192/claude-code-hooks; do
     claude plugin marketplace add "$m" >/dev/null 2>&1 || true   # already added is fine
   done
+  if [ "$WITH_ASTRYX" = 1 ]; then
+    claude plugin marketplace add meta/astryx >/dev/null 2>&1 || true
+  fi
   PLUGINS=(
     superpowers@claude-plugins-official
     frontend-design@claude-plugins-official
@@ -125,6 +139,9 @@ else
     guard-pack@claude-code-hooks
     protect-tests@claude-code-hooks
   )
+  if [ "$WITH_ASTRYX" = 1 ]; then
+    PLUGINS+=(astryx@astryx)
+  fi
   failed=()
   for p in "${PLUGINS[@]}"; do
     if claude plugin install "$p" >/dev/null 2>&1; then echo "    ok  $p"; else echo "    !!  $p"; failed+=("$p"); fi

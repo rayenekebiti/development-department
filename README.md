@@ -32,7 +32,8 @@ cd development-department
 
 The installer, at user scope (works in every project):
 
-1. Copies the 10 agents to `~/.claude/agents/` and the 5 hook scripts to `~/.claude/hooks/team/`.
+1. Copies the 10 agents to `~/.claude/agents/`, the Astryx routing helper to
+   `~/.claude/tools/development-department/`, and the 5 hook scripts to `~/.claude/hooks/team/`.
 2. Adds the hook entries to `~/.claude/settings.json`. It keeps your existing settings and skips entries
    that are already there.
 3. Sets Ponytail's `defaultMode` to `off` (see [Plugins](#plugins)).
@@ -40,6 +41,34 @@ The installer, at user scope (works in every project):
 
 Use `./install.sh --no-plugins` to skip step 4. Any file it replaces is first copied to
 `~/.claude/backups/development-department-<time>/`. It is safe to run again.
+
+### Optional: Astryx
+
+[Astryx](https://github.com/meta/astryx) is Meta's Beta design system for **React 19+**. It is a component,
+theme, template and CLI toolchain, not a replacement for `frontend-ux`. Install its agent skill with:
+
+```bash
+./install.sh --astryx
+```
+
+This adds the `meta/astryx` marketplace and `astryx@astryx` plugin. It does **not** install Astryx into any
+application. `frontend-ux` loads the skill on demand and uses the project's local CLI:
+
+- Existing `@astryxdesign/core` project: follow its setup.
+- Explicit user request on a React 19+ project: install Core and CLI at the same exact version and initialize it.
+- Anything else: preserve the current UI stack. An incompatible request is reported instead of triggering a
+  React upgrade.
+
+The routing helper is installed even with `--no-plugins`; without the plugin, the agent follows the project's
+Astryx guide and CLI directly. To add the plugin without running the installer:
+
+```bash
+claude plugin marketplace add meta/astryx
+claude plugin install astryx@astryx
+```
+
+Use [the Astryx pilot](docs/astryx-pilot.md) to compare quality, accessibility, speed and cost before changing
+this opt-in policy.
 
 Then:
 
@@ -149,6 +178,7 @@ Each role owns one thing. Anything outside it goes to the named teammate.
 **2. `frontend-ux`: presentation layer**
 - **Owns:** components, pages, layout, styling, design tokens, UI state, form messages, responsiveness, accessibility (WCAG 2.2 AA).
 - **Not its job:** API or business logic (`feature-builder`); tokens, sessions, payment calls (`auth-payments`).
+- **UI stack:** matches the existing project; uses Astryx only when already installed or explicitly requested on React 19+.
 - **Call when:** a step changes what the user sees or touches.
 - **Delivers:** UI code, plus screenshots at 375 / 768 / 1440 px.
 - **Done when:** loading, empty and error states exist; everything works by keyboard; the console is clean.
@@ -222,6 +252,7 @@ normal session route work on its own, add this to a project's `CLAUDE.md` (or `~
 |---------|--------|-------------|
 | all | `superpowers` | `anthropics/claude-plugins-official` |
 | frontend-ux | `frontend-design` | official |
+| frontend-ux (optional) | `astryx` (on-demand skill and CLI guidance) | `meta/astryx` |
 | frontend-ux, test-writer | `playwright` (browser MCP), `webapp-testing` skill | official, `anthropics/skills` |
 | feature-builder, code-reviewer | `ponytail` | `DietrichGebert/ponytail` |
 | security-reviewer | `claude-security`, `security-guidance` | official |
@@ -262,15 +293,17 @@ risky patterns on edits.
 
 ## Uninstall
 
-1. Delete the 10 agent files from `~/.claude/agents/` and the folder `~/.claude/hooks/team/`.
+1. Delete the 10 agent files from `~/.claude/agents/`, the folder `~/.claude/hooks/team/`, and
+   `~/.claude/tools/development-department/`.
 2. Remove the hook entries that point to `.claude/hooks/team/` from `~/.claude/settings.json`.
-3. Optionally remove plugins with `claude plugin uninstall <name@marketplace>`.
+3. Optionally remove plugins with `claude plugin uninstall <name@marketplace>` (including `astryx@astryx`).
 
 ## Caveats
 
 - Preloaded `skills:` may not load when agents run as experimental agent-team teammates. They still
   load skills on demand through the Skill tool.
 - `playwright` and `context7` run external MCP servers. Read third-party skill packs before installing them.
+- Astryx is Beta and React 19+ only. Its plugin is opt-in and never changes a non-Astryx app's dependencies by default.
 - The read-only guard stops accidental writes, not a determined bypass.
 
 ## License
@@ -286,6 +319,8 @@ python3 -m venv .venv && .venv/bin/pip install gepa
 .venv/bin/python improve/gepa_agent.py codebase-scout --budget 18
 # tests for the scorer and the checks (no model calls)
 python3 -m unittest discover -s improve
+# Astryx routing and installer tests (no model calls or network; the claude CLI is faked)
+python3 -m unittest discover -s tests -v
 # self-test: start from a deliberately weak prompt
 .venv/bin/python improve/gepa_agent.py codebase-scout --budget 30 --seed-file improve/tasks/selftest-weak-scout.md
 ```
