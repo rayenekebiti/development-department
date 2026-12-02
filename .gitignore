@@ -5,3 +5,4 @@ improve/*.log
 __pycache__/
 *.pyc
 observer/discovery/runs/
+optimize/runs/
