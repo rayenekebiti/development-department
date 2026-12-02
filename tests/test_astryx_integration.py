@@ -36,8 +36,10 @@ class ReactRanges(unittest.TestCase):
 
     def test_missing_node_conservatively_blocks_new_adoption(self):
         with mock.patch.object(astryx_route.shutil, "which", return_value=None):
-            astryx_route.react_supports_19.cache_clear()
-            self.assertFalse(astryx_route.react_supports_19("^19.0.0"))
+            for spec in ("^19.0.0", "*", "x", "latest", "next", "canary", "npm:react@latest"):
+                with self.subTest(spec=spec):
+                    astryx_route.react_supports_19.cache_clear()
+                    self.assertFalse(astryx_route.react_supports_19(spec))
         astryx_route.react_supports_19.cache_clear()
 
 
