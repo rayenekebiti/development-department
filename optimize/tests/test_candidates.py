@@ -29,18 +29,21 @@ def synthetic_candidate_manifest():
         "agents": {
             "worker": {
                 "model_id": "model-a", "allowed_models": ["model-a", "model-b"],
+                "model_floor": "model-b", "model_strength_order": ["model-b", "model-a"],
                 "effort": "high", "allowed_efforts": ["low", "medium", "high"], "effort_floor": "low",
                 "max_turns": 8, "min_turns": 2, "skills": [skill], "tools": [],
                 "required_skills": [], "required_tools": [], "verbosity_floor": "concise",
             },
             "auth-payments": {
                 "model_id": "model-a", "allowed_models": ["model-a", "model-b"],
+                "model_floor": "model-a", "model_strength_order": ["model-b", "model-a"],
                 "effort": "high", "allowed_efforts": ["medium", "high"], "effort_floor": "high",
                 "max_turns": 8, "min_turns": 4, "skills": [dict(skill, required=True)], "tools": [],
                 "required_skills": ["skill-a"], "required_tools": [], "verbosity_floor": "standard",
             },
             "security-reviewer": {
                 "model_id": "model-a", "allowed_models": ["model-a"],
+                "model_floor": "model-a", "model_strength_order": ["model-a"],
                 "effort": "high", "allowed_efforts": ["high"], "effort_floor": "high",
                 "max_turns": 8, "min_turns": 4, "skills": [dict(skill, required=True)], "tools": [],
                 "required_skills": ["skill-a"], "required_tools": [], "verbosity_floor": "standard",
@@ -160,6 +163,23 @@ class CandidateTests(unittest.TestCase):
         manifest["context_sections"]["context-a"]["required"] = True
         with self.assertRaises(SchemaError):
             build_candidate(synthetic_hypothesis("context_inclusion", {"context_section_id": "context-a", "enabled": False}), manifest)
+
+    def test_model_floor_uses_declared_strength_order_even_at_current_floor(self):
+        manifest = synthetic_candidate_manifest()
+        worker = manifest["agents"]["worker"]
+        worker.update({
+            "model_id": "model-a", "model_floor": "model-a",
+            "allowed_models": ["model-a", "model-b"],
+            "model_strength_order": ["model-b", "model-a"],
+        })
+        hypothesis = synthetic_hypothesis("model_selection", {"role": "worker", "model_id": "model-b"})
+        with self.assertRaises(SchemaError) as caught:
+            build_candidate(hypothesis, manifest)
+        self.assertEqual(str(caught.exception), "MODEL_FLOOR_VIOLATION")
+
+        del worker["model_strength_order"]
+        with self.assertRaises(SchemaError):
+            build_candidate(hypothesis, manifest)
 
     def test_no_security_verification_ci_test_or_permission_weakening(self):
         manifest = synthetic_candidate_manifest()

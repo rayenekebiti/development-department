@@ -1,5 +1,6 @@
 """Deterministic, all-attempted-run aggregation with explicit missing states."""
 from decimal import Decimal, localcontext
+from fractions import Fraction
 import statistics
 
 from optimize.schemas import (
@@ -60,12 +61,36 @@ def _cost(tokens, pricing):
         return _decimal_text(value)
 
 
+def _terminating_scale(value):
+    denominator = value.denominator
+    twos = 0
+    fives = 0
+    while denominator % 2 == 0:
+        denominator //= 2
+        twos += 1
+    while denominator % 5 == 0:
+        denominator //= 5
+        fives += 1
+    return max(twos, fives) if denominator == 1 else None
+
+
 def _ratio(numerator, denominator):
     if numerator is None or denominator == 0:
         return None
+    exact = Fraction(Decimal(numerator)) / denominator
+    scale = _terminating_scale(exact)
     with localcontext() as context:
-        context.prec = 60
-        return _decimal_text(Decimal(numerator) / Decimal(denominator))
+        context.prec = max(
+            60, len(str(abs(exact.numerator))) + len(str(exact.denominator)) + (scale or 0) + 20,
+        )
+        return _decimal_text(Decimal(exact.numerator) / Decimal(exact.denominator))
+
+
+def _ratio_label(value, numerator, denominator):
+    if value is None:
+        return "UNKNOWN"
+    exact = Fraction(Decimal(numerator)) / denominator
+    return "DERIVED" if _terminating_scale(exact) is not None else "DERIVED_ROUNDED"
 
 
 def _distribution(values):
@@ -82,6 +107,21 @@ def _sum_or_unknown(values):
     if any(not isinstance(value, int) or isinstance(value, bool) for value in values):
         return None
     return sum(values)
+
+
+def _agent_coverage(run, records):
+    if not records or not run["usage_ids"]:
+        return False
+    declared = {agent["agent_id"] for agent in run["agents"]}
+    measured = {record["agent"]["agent_id"] for record in records}
+    return declared == measured and all(not _is_missing(record["invocation_id"]) for record in records)
+
+
+def _sum_records(records):
+    tokens = _empty_tokens()
+    for record in records:
+        _add_tokens(tokens, record)
+    return tokens
 
 
 def _group_summary(group_runs, primary_by_run, pricing, missing_usage=()):
@@ -141,18 +181,28 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
             _fail("INCOMPATIBLE_PRICING")
 
     # Run-scope records are authoritative. Agent records are attribution only and
-    # are never added a second time. Agent-only runs sum genuinely measured agents.
+    # are never added a second time. Agent-only totals require complete coverage.
     primary_by_run = {}
     agent_by_run = {}
+    agent_coverage = {}
     for run_id in run_ids:
+        run = by_id[run_id]
         records = sorted(linked[run_id], key=lambda item: item["usage_id"])
         agent_by_run[run_id] = [record for record in records if record["scope"] == "agent"]
         run_scope = [record for record in records if record["scope"] == "run"]
+        agent_coverage[run_id] = _agent_coverage(run, agent_by_run[run_id])
+        if run_scope and agent_by_run[run_id]:
+            run_tokens = _sum_records(run_scope)
+            agent_tokens = _sum_records(agent_by_run[run_id])
+            if not agent_coverage[run_id] or run_tokens != agent_tokens:
+                _fail("RUN_AGENT_USAGE_MISMATCH")
         primary_by_run[run_id] = run_scope or agent_by_run[run_id]
 
     missing_usage = {
         run["run_id"] for run in canonical_runs
         if not primary_by_run[run["run_id"]]
+        or (not any(record["scope"] == "run" for record in linked[run["run_id"]])
+            and not agent_coverage[run["run_id"]])
         or set(run["usage_ids"]) - {record["usage_id"] for record in linked[run["run_id"]]}
     }
     result = _group_summary(canonical_runs, primary_by_run, pricing, missing_usage)
@@ -202,7 +252,9 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
                     _add_tokens(tokens, record)
             by_agent[agent_id] = _with_total(tokens)
         result["agent_totals"] = {**by_classification, "by_agent": by_agent}
-        agent_label = "DERIVED"
+        agent_label = "DERIVED" if all(
+            agent_coverage[run_id] for run_id in run_ids if agent_by_run[run_id]
+        ) else "UNKNOWN"
     else:
         result["agent_totals"] = {"lead": None, "subagent": None, "by_agent": {}}
         agent_label = "UNKNOWN"
@@ -273,8 +325,12 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
         "outcome_counts": "OBSERVED",
         "total_tokens": "DERIVED" if result["token_totals"]["total_tokens"] is not None else "UNKNOWN",
         "total_cost": "DERIVED" if result["total_cost"] is not None else "UNKNOWN",
-        "tokens_per_accepted": "DERIVED" if result["tokens_per_accepted"] is not None else "UNKNOWN",
-        "cost_per_accepted": "DERIVED" if result["cost_per_accepted"] is not None else "UNKNOWN",
+        "tokens_per_accepted": _ratio_label(
+            result["tokens_per_accepted"], result["token_totals"]["total_tokens"], result["accepted_count"],
+        ) if result["token_totals"]["total_tokens"] is not None else "UNKNOWN",
+        "cost_per_accepted": _ratio_label(
+            result["cost_per_accepted"], result["total_cost"], result["accepted_count"],
+        ) if result["total_cost"] is not None else "UNKNOWN",
         "agent_totals": agent_label,
         "retry_usage": "DERIVED" if retry_records else "UNKNOWN",
         "wall_time_ms": "DERIVED" if result["wall_time_ms"]["median"] is not None else "UNKNOWN",

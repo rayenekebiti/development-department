@@ -98,9 +98,14 @@ def _ci_fragment(value, required, head):
             raise SchemaError("INVALID_CI_RECORD")
         conclusions.append(check["conclusion"])
     failed = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
-    if value["combined_status"] in ("failure", "error", "pending") or any(item in failed for item in conclusions):
+    acceptable = {"success", "neutral", "skipped"}
+    if value["combined_status"] in ("failure", "error") or any(item in failed for item in conclusions):
         status = "FAIL"
-    elif any(item == "success" for item in conclusions) or value["combined_status"] == "success":
+    elif (
+        value["combined_status"] == "success" and conclusions
+        and all(item in acceptable for item in conclusions)
+        and any(item == "success" for item in conclusions)
+    ):
         status = "PASS"
     else:
         status = "UNKNOWN"

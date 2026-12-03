@@ -114,6 +114,115 @@ class AggregationTests(unittest.TestCase):
         self.assertIsNone(no_agents["agent_totals"]["lead"])
         self.assertEqual(no_agents["fact_labels"]["agent_totals"], "UNKNOWN")
 
+    def test_partial_agent_only_usage_is_not_a_complete_run_total(self):
+        run = synthetic_run()
+        run["agents"] = [
+            {"agent_id": "lead-a", "role": "team-lead", "classification": "lead"},
+            {"agent_id": "worker-a", "role": "builder", "classification": "subagent"},
+        ]
+        run["usage_ids"] = ["usage-lead"]
+        lead = synthetic_usage(usage_id="usage-lead")
+        lead.update({
+            "scope": "agent",
+            "agent": {"agent_id": "lead-a", "role": "team-lead", "classification": "lead"},
+        })
+        result = aggregate_arm([run], [lead])
+        self.assertFalse(result["usage_complete"])
+        self.assertEqual(result["missing_data"]["usage"], 1)
+        self.assertTrue(all(value is None for value in result["token_totals"].values()))
+        self.assertIsNone(result["total_cost"])
+        self.assertIsNone(result["tokens_per_accepted"])
+        self.assertIsNone(result["cost_per_accepted"])
+        budget = check_run_budget(result, {
+            "total_tokens": 10000, "cost": "1", "wall_time_ms": 10000,
+            "human_interventions": 1, "retries": 1, "failures": 1,
+        })
+        self.assertEqual(budget["status"], "UNKNOWN")
+        self.assertEqual(budget["unknown"], ["cost", "total_tokens"])
+
+    def test_complete_agent_only_usage_and_exact_run_reconciliation(self):
+        run = synthetic_run()
+        run["agents"] = [
+            {"agent_id": "lead-a", "role": "team-lead", "classification": "lead"},
+            {"agent_id": "worker-a", "role": "builder", "classification": "subagent"},
+        ]
+        run["usage_ids"] = ["usage-lead", "usage-worker"]
+        lead = synthetic_usage(usage_id="usage-lead")
+        lead.update({
+            "scope": "agent",
+            "agent": {"agent_id": "lead-a", "role": "team-lead", "classification": "lead"},
+            "fresh_input_tokens": 600, "output_tokens": 100,
+            "cache_read_tokens": 100, "cache_write_tokens": 100,
+        })
+        worker = synthetic_usage(usage_id="usage-worker")
+        worker.update({
+            "scope": "agent",
+            "agent": {"agent_id": "worker-a", "role": "builder", "classification": "subagent"},
+            "fresh_input_tokens": 400, "output_tokens": 100,
+            "cache_read_tokens": 200, "cache_write_tokens": 300,
+        })
+        agent_only = aggregate_arm([run], [lead, worker])
+        self.assertTrue(agent_only["usage_complete"])
+        self.assertEqual(agent_only["token_totals"]["total_tokens"], 1900)
+
+        run["usage_ids"].append("usage-run-a")
+        reconciled = aggregate_arm([run], [synthetic_usage(), lead, worker])
+        self.assertTrue(reconciled["usage_complete"])
+        self.assertEqual(reconciled["token_totals"]["total_tokens"], 1900)
+
+    def test_run_agent_usage_mismatch_is_rejected(self):
+        run = synthetic_run()
+        run["agents"] = [
+            {"agent_id": "lead-a", "role": "team-lead", "classification": "lead"},
+        ]
+        run["usage_ids"] = ["usage-run-a", "usage-lead"]
+        agent = synthetic_usage(usage_id="usage-lead")
+        agent.update({
+            "scope": "agent",
+            "agent": {"agent_id": "lead-a", "role": "team-lead", "classification": "lead"},
+            "fresh_input_tokens": 1000000, "output_tokens": 0,
+            "cache_read_tokens": 0, "cache_write_tokens": 0,
+        })
+        with self.assertRaises(SchemaError) as caught:
+            aggregate_arm([run], [synthetic_usage(), agent])
+        self.assertEqual(str(caught.exception), "RUN_AGENT_USAGE_MISMATCH")
+
+    def test_cost_division_preserves_hundred_digit_exact_cost(self):
+        price = "9" * 100
+        usage = synthetic_usage()
+        usage.update({
+            "fresh_input_tokens": 1000000, "output_tokens": 0,
+            "cache_read_tokens": 0, "cache_write_tokens": 0,
+        })
+        usage["pricing"].update({
+            "fresh_input_per_million": price, "output_per_million": "0",
+            "cache_read_per_million": "0", "cache_write_per_million": "0",
+        })
+        result = aggregate_arm([synthetic_run()], [usage])
+        self.assertEqual(result["total_cost"], price)
+        self.assertEqual(result["cost_per_accepted"], price)
+
+    def test_nonterminating_cost_ratio_is_explicitly_labeled_rounded(self):
+        runs = [synthetic_run("run-%d" % index) for index in range(3)]
+        usage = []
+        for index, run in enumerate(runs):
+            record = synthetic_usage(run["run_id"])
+            record.update({
+                "fresh_input_tokens": 1 if index == 0 else 0, "output_tokens": 0,
+                "cache_read_tokens": 0, "cache_write_tokens": 0,
+            })
+            record["pricing"].update({
+                "fresh_input_per_million": "1", "output_per_million": "0",
+                "cache_read_per_million": "0", "cache_write_per_million": "0",
+            })
+            usage.append(record)
+        result = aggregate_arm(runs, usage)
+        self.assertEqual(result["accepted_count"], 3)
+        self.assertEqual(result["total_cost"], "0.000001")
+        self.assertTrue(result["cost_per_accepted"].startswith("0.000000333333"))
+        self.assertEqual(result["fact_labels"]["cost_per_accepted"], "DERIVED_ROUNDED")
+        self.assertEqual(result["fact_labels"]["tokens_per_accepted"], "DERIVED_ROUNDED")
+
     def test_retry_rework_task_class_phase_invocations_and_accepted_cost(self):
         run = synthetic_run()
         run["retries"] = 1

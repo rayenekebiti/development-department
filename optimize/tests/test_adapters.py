@@ -96,6 +96,37 @@ class VerificationAdapterTests(unittest.TestCase):
         record["ci"]["check_runs"][0]["conclusion"] = "failure"
         self.assertEqual(verification_to_fragment(record)["ci"]["status"], "FAIL")
 
+    def test_ci_pass_requires_complete_acceptable_checks_and_positive_success(self):
+        record = synthetic_final()
+        record["ci"]["check_runs"].append({
+            "name": "synthetic-pending", "conclusion": None, "url": "https://ci.invalid/pending",
+        })
+        self.assertEqual(verification_to_fragment(record)["ci"]["status"], "UNKNOWN")
+
+        record = synthetic_final()
+        record["ci"]["check_runs"].append({
+            "name": "synthetic-neutral", "conclusion": "neutral", "url": "https://ci.invalid/neutral",
+        })
+        self.assertEqual(verification_to_fragment(record)["ci"]["status"], "PASS")
+
+        record = synthetic_final()
+        record["ci"]["check_runs"].append({
+            "name": "synthetic-second-success", "conclusion": "success", "url": "https://ci.invalid/success",
+        })
+        self.assertEqual(verification_to_fragment(record)["ci"]["status"], "PASS")
+
+        record = synthetic_final()
+        record["ci"]["check_runs"] = []
+        self.assertEqual(verification_to_fragment(record)["ci"]["status"], "UNKNOWN")
+
+        record = synthetic_final()
+        record["ci"]["check_runs"][0]["conclusion"] = "neutral"
+        self.assertEqual(verification_to_fragment(record)["ci"]["status"], "UNKNOWN")
+
+        record = synthetic_final()
+        record["ci"]["check_runs"][0]["conclusion"] = "unrecognized"
+        self.assertEqual(verification_to_fragment(record)["ci"]["status"], "UNKNOWN")
+
     def test_negative_signal_exit_is_a_valid_failed_check(self):
         record = synthetic_check()
         record["exit_code"] = -9
