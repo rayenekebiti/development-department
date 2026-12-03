@@ -76,7 +76,7 @@ class AggregationTests(unittest.TestCase):
         random.Random(42).shuffle(shuffled_runs)
         random.Random(7).shuffle(shuffled_usage)
         self.assertEqual(aggregate_arm(shuffled_runs, shuffled_usage), expected)
-        self.assertEqual(expected["wall_time_ms"]["median"], 1166.5)
+        self.assertEqual(expected["wall_time_ms"]["median"], {"numerator": 2333, "denominator": 2})
 
     def test_measured_agents_lead_subagent_and_retries_are_separate(self):
         run = synthetic_run()

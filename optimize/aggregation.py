@@ -1,7 +1,6 @@
 """Deterministic, all-attempted-run aggregation with explicit missing states."""
 from decimal import Decimal, localcontext
 from fractions import Fraction
-import statistics
 
 from optimize.schemas import (
     BUDGET_DIMENSIONS,
@@ -93,10 +92,22 @@ def _ratio_label(value, numerator, denominator):
     return "DERIVED" if _terminating_scale(exact) is not None else "DERIVED_ROUNDED"
 
 
+def _median(measured):
+    if not measured:
+        return None
+    middle = len(measured) // 2
+    if len(measured) % 2:
+        return measured[middle]
+    exact = Fraction(measured[middle - 1] + measured[middle], 2)
+    if exact.denominator == 1:
+        return exact.numerator
+    return {"numerator": exact.numerator, "denominator": exact.denominator}
+
+
 def _distribution(values):
     measured = sorted(value for value in values if isinstance(value, int) and not isinstance(value, bool))
     return {
-        "median": statistics.median(measured) if measured else None,
+        "median": _median(measured),
         "min": measured[0] if measured else None,
         "max": measured[-1] if measured else None,
         "missing": len(values) - len(measured),
@@ -188,7 +199,10 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
     for run_id in run_ids:
         run = by_id[run_id]
         records = sorted(linked[run_id], key=lambda item: item["usage_id"])
-        agent_by_run[run_id] = [record for record in records if record["scope"] == "agent"]
+        agent_by_run[run_id] = [
+            record for record in records
+            if record["scope"] == "agent" and "agent_telemetry" not in run["missing_data"]
+        ]
         run_scope = [record for record in records if record["scope"] == "run"]
         agent_coverage[run_id] = _agent_coverage(run, agent_by_run[run_id])
         if run_scope and agent_by_run[run_id]:
@@ -200,7 +214,8 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
 
     missing_usage = {
         run["run_id"] for run in canonical_runs
-        if not primary_by_run[run["run_id"]]
+        if "usage" in run["missing_data"]
+        or not primary_by_run[run["run_id"]]
         or (not any(record["scope"] == "run" for record in linked[run["run_id"]])
             and not agent_coverage[run["run_id"]])
         or set(run["usage_ids"]) - {record["usage_id"] for record in linked[run["run_id"]]}
@@ -260,9 +275,14 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
         agent_label = "UNKNOWN"
 
     primary = [record for run_id in run_ids for record in primary_by_run[run_id]]
+    phase_missing = any("workflow_phase" in run["missing_data"] for run in canonical_runs)
+    phase_primary = [] if phase_missing else primary
+    invocation_missing = {
+        run["run_id"] for run in canonical_runs if "invocations" in run["missing_data"]
+    }
     retry_records = [record for record in primary if not _is_missing(record["retry_id"])]
     rework_records = [
-        record for record in primary
+        record for record in phase_primary
         if not _is_missing(record["workflow_phase"]) and record["workflow_phase"] in ("rework", "retry", "repair")
     ]
     retry_usage = {}
@@ -286,27 +306,28 @@ def aggregate_arm(runs, usage, _include_task_classes=True):
 
     result["by_workflow_phase"] = {}
     phases = sorted({
-        record["workflow_phase"] for record in primary if not _is_missing(record["workflow_phase"])
+        record["workflow_phase"] for record in phase_primary if not _is_missing(record["workflow_phase"])
     })
     for phase in phases:
         tokens = _empty_tokens()
-        for record in primary:
+        for record in phase_primary:
             if not _is_missing(record["workflow_phase"]) and record["workflow_phase"] == phase:
                 _add_tokens(tokens, record)
         result["by_workflow_phase"][phase] = {
             **_with_total(tokens), "cost": _cost(tokens, pricing), "label": "DERIVED",
         }
-    invocation_records = [record for record in primary if not _is_missing(record["invocation_id"])]
+    invocation_records = [
+        record for record in primary
+        if record["run_id"] not in invocation_missing and not _is_missing(record["invocation_id"])
+    ]
     result["invocation_counts"] = {
         "total": len(invocation_records),
         "unique": len({(record["run_id"], record["invocation_id"]) for record in invocation_records}),
         "missing": len(primary) - len(invocation_records),
         "by_phase": {
             phase: sum(
-                not _is_missing(record["invocation_id"])
-                and not _is_missing(record["workflow_phase"])
-                and record["workflow_phase"] == phase
-                for record in primary
+                not _is_missing(record["workflow_phase"]) and record["workflow_phase"] == phase
+                for record in invocation_records
             ) for phase in phases
         },
     }
