@@ -58,17 +58,91 @@ class LinkedUsageMarkerTests(SyntheticExperiment):
 
 
 class AnalysisBundleReconciliationTests(SyntheticExperiment):
-    def add_analysis_run(self, run_id, arm="control"):
+    def add_analysis_run(self, run_id, arm="control", task_id="task-a", declare=True):
         declared = self.manifest["dataset"]["splits"]["analysis"]
-        declared["run_ids"].append(run_id)
-        declared["arms"]["candidate" if arm == "candidate" else "baseline"]["run_ids"].append(run_id)
+        if declare:
+            declared["run_ids"].append(run_id)
+            declared["arms"]["candidate" if arm == "candidate" else "baseline"]["run_ids"].append(run_id)
         run = copy.deepcopy(next(run for run in self.runs if run["run_id"] == "run-a"))
-        run.update(run_id=run_id, arm=arm, usage_ids=["usage-" + run_id])
+        run.update(run_id=run_id, arm=arm, task_id=task_id, usage_ids=["usage-" + run_id])
         record = copy.deepcopy(next(record for record in self.usage if record["run_id"] == "run-a"))
         record.update(usage_id="usage-" + run_id, run_id=run_id)
         self.runs.append(run)
         self.usage.append(record)
         return run, record
+
+    def assert_analysis_record_rejected_before_staging(self, code):
+        report = self.compare()
+        self.assertEqual(report["verdict"], "INVALID_EXPERIMENT")
+        self.assertEqual(report["errors"], [code])
+        with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
+            with self.assertRaises(SchemaError) as caught:
+                experiments.evaluate_and_write(
+                    self.frozen, self.runs, self.usage, self.frozen["experiment_id"],
+                )
+            self.assertEqual(str(caught.exception), code)
+        self.assertFalse((self.root / "runs" / self.frozen["experiment_id"]).exists())
+        self.assertFalse((self.root / "runs" / "holdout-ledgers").exists())
+
+        inputs = self.root / "cli-inputs"
+        inputs.mkdir()
+
+        def write(name, value):
+            path = inputs / name
+            path.write_text(json.dumps(value), encoding="utf-8")
+            return str(path)
+
+        args = ["--manifest", write("manifest.json", self.manifest)]
+        by_run = {item["run_id"]: item for item in self.runs}
+        for split in ("analysis", "development", "holdout"):
+            for item in self.runs:
+                if item["split"] == split:
+                    args.extend(["--%s-run" % split, write(item["run_id"] + ".json", item)])
+            for item in self.usage:
+                if by_run[item["run_id"]]["split"] == split:
+                    args.extend(["--%s-usage" % split, write(item["usage_id"] + ".json", item)])
+        reads = []
+        original_read = cli._read_object
+
+        def tracked_read(path):
+            reads.append(str(path))
+            return original_read(path)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"),
+            mock.patch("optimize.cli._read_object", side_effect=tracked_read),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            result = cli.main(args)
+        self.assertEqual(result, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue().strip(), code)
+        self.assertFalse(any("holdout" in path for path in reads))
+        self.assertFalse((self.root / "runs" / self.frozen["experiment_id"]).exists())
+        self.assertFalse((self.root / "runs" / "holdout-ledgers").exists())
+
+    def test_unsupported_analysis_arm_is_rejected_before_staging(self):
+        self.add_analysis_run("declared-analysis", arm="unexpected-arm")
+        self.freeze()
+        self.assert_analysis_record_rejected_before_staging("UNCONTROLLED_ARM")
+
+    def test_undeclared_unsupported_analysis_run_is_rejected_before_staging(self):
+        self.add_analysis_run("undeclared-analysis", arm="unexpected-arm", declare=False)
+        self.assert_analysis_record_rejected_before_staging("UNDECLARED_SPLIT_RECORD")
+
+    def test_undeclared_analysis_record_membership_is_rejected_before_staging(self):
+        for field in ("run_id", "task_id"):
+            with self.subTest(field=field):
+                self.reset()
+                if field == "run_id":
+                    self.add_analysis_run("undeclared-analysis", declare=False)
+                else:
+                    self.add_analysis_run("declared-analysis", task_id="undeclared-task")
+                    self.freeze()
+                self.assert_analysis_record_rejected_before_staging("UNDECLARED_SPLIT_RECORD")
 
     def test_omitted_expensive_analysis_run_is_invalid_before_holdout_consumption(self):
         run, record = self.add_analysis_run("run-expensive-analysis")
