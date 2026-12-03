@@ -279,7 +279,29 @@ def validate_run_record(value):
     supplied_missing = value.get("missing_data", [])
     if not isinstance(supplied_missing, list) or any(code not in MISSING_DATA_CODES for code in supplied_missing):
         _error("INVALID_MISSING_DATA_MARKER")
-    inferred = set(supplied_missing)
+    marker_fields = {
+        "usage": ("usage_ids",),
+        "timing": ("duration_ms", "started_at", "finished_at"),
+        "retries": ("retries",),
+        "human_interventions": ("human_interventions",),
+        "agent_telemetry": ("agents",),
+        "acceptance": ("acceptance",),
+        "ci": ("ci",),
+        "repository": ("repository",),
+        "base_commit": ("base_commit",),
+        "final_commit": ("final_commit",),
+        "model": ("model",),
+        "effort": ("effort",),
+        "delegations": ("delegations",),
+        "later_defects": ("later_defects",),
+        "verification": ("verification_ids",),
+        "finalization": ("finalization_ids",),
+        "outcome": ("outcome",),
+        "agent_events": ("agent_events",),
+        "workflow_phase": ("usage_ids",),
+        "invocations": ("usage_ids",),
+    }
+    inferred = set()
     defaults = {
         "usage": not result["usage_ids"], "agent_telemetry": not result["agents"],
         "verification": not result["verification_ids"], "finalization": not result["finalization_ids"],
@@ -311,7 +333,15 @@ def validate_run_record(value):
         and not result["acceptance"]["evidence_ids"]
     ):
         inferred.add("acceptance")
-    result["missing_data"] = sorted(inferred)
+    for marker in supplied_missing:
+        populated = any(
+            bool(result[field]) if isinstance(result[field], list)
+            else not _is_missing(result[field])
+            for field in marker_fields[marker]
+        )
+        if populated and marker not in inferred:
+            _error("CONTRADICTORY_MISSING_DATA")
+    result["missing_data"] = sorted(inferred | set(supplied_missing))
     return result
 
 

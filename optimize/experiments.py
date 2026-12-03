@@ -2,7 +2,7 @@
 import copy
 from collections import Counter
 from datetime import datetime
-from decimal import Decimal, ROUND_CEILING, localcontext
+from decimal import Decimal, localcontext
 from fractions import Fraction
 import hashlib
 import json
@@ -516,11 +516,18 @@ def _max_actual_overlap(runs):
 
 def _campaign_budget(runs, usage, limits):
     aggregate = aggregate_arm(runs, usage)
+    wall_time_ms = aggregate["wall_time_ms_total"]
+    exact_cost_micros = (
+        None if aggregate["total_cost"] is None
+        else Fraction(Decimal(aggregate["total_cost"])) * 1_000_000
+    )
     measured = {
         "analyzer_calls": 1, "experiments": 1, "parallel_runs": _max_actual_overlap(runs),
         "retries": aggregate["retry_totals"]["total_retries"],
-        "wall_seconds": None if aggregate["wall_time_ms_total"] is None else int((Decimal(aggregate["wall_time_ms_total"]) / 1000).to_integral_value(rounding=ROUND_CEILING)),
-        "estimated_cost_micros": None if aggregate["total_cost"] is None else int((Decimal(aggregate["total_cost"]) * 1000000).to_integral_value(rounding=ROUND_CEILING)),
+        "wall_seconds": None if wall_time_ms is None else (wall_time_ms + 999) // 1000,
+        "estimated_cost_micros": None if exact_cost_micros is None else (
+            exact_cost_micros.numerator + exact_cost_micros.denominator - 1
+        ) // exact_cost_micros.denominator,
     }
     unknown = sorted(key for key, value in measured.items() if value is None)
     if unknown:
@@ -658,6 +665,13 @@ def _determine_verdict(report):
 def compare_experiment(manifest, runs, usage):
     """Compare every supplied matched run; never select successful or cheap runs."""
     candidate_hash = _validate_frozen(manifest)
+    try:
+        return _compare_experiment(manifest, runs, usage, candidate_hash)
+    except SchemaError as error:
+        return _invalid(manifest, candidate_hash, str(error))
+
+
+def _compare_experiment(manifest, runs, usage, candidate_hash):
     try:
         canonical_runs = [validate_run_record(run) for run in runs]
         canonical_usage = [validate_token_usage(record) for record in usage]
@@ -1442,10 +1456,9 @@ def evaluate_and_write(manifest, runs, usage, run_id=None):
         raise SchemaError("EXPERIMENT_ID_MISMATCH")
     canonical_runs = [validate_run_record(run) for run in runs]
     canonical_usage = [validate_token_usage(record) for record in usage]
-    _validate_records(manifest, canonical_runs, canonical_usage)
-    support_runs = [run for run in canonical_runs if run["split"] in ("analysis", "development")]
-    support_ids = {run["run_id"] for run in support_runs}
-    support_usage = [record for record in canonical_usage if record["run_id"] in support_ids]
-    validate_candidate_support(manifest, support_runs, support_usage)
+    report = compare_experiment(manifest, canonical_runs, canonical_usage)
+    _validate_report(report, run_id)
+    if report["verdict"] == "INVALID_EXPERIMENT":
+        raise SchemaError(report["errors"][0])
     destination = _stage_frozen(manifest, run_id)
-    return _compare_and_write_staged(manifest, canonical_runs, canonical_usage, destination)
+    return report, _write_staged_artifacts(report, destination)
