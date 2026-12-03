@@ -1,7 +1,9 @@
 """Controlled offline comparison and uninstalled, human-review-only artifacts."""
 import copy
 from collections import Counter
+from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, localcontext
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -52,6 +54,7 @@ LIMITATIONS = (
     "Out-of-scope edits and missed findings have no offline-run/v1 measurement field.",
     "Verification references are not actual verification JSON; CI and acceptance remain distinct.",
     "The canonical token boundary is not provider compatibility.",
+    "Artifact path checks are not dir-FD-atomic; ancestor-directory replacement races remain possible.",
 )
 WARNINGS = [
     "NO_QUALITY_EQUIVALENCE_CLAIM",
@@ -65,7 +68,18 @@ HOLDOUT_POLICY = {
 }
 
 
+def _fraction(value):
+    if isinstance(value, Fraction):
+        return value
+    return Fraction(Decimal(value)) if not isinstance(value, int) else Fraction(value)
+
+
 def _decimal_text(value):
+    """Format a presentation only; decisions always use the original Fraction."""
+    if isinstance(value, Fraction):
+        with localcontext() as context:
+            context.prec = 60
+            value = Decimal(value.numerator) / Decimal(value.denominator)
     text = format(value, "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
@@ -73,11 +87,48 @@ def _decimal_text(value):
 
 
 def _rate(numerator, denominator):
-    if not denominator:
+    return Fraction(numerator, denominator) if denominator else None
+
+
+def _exact_ratio(numerator, denominator):
+    if numerator is None or not denominator:
         return None
-    with localcontext() as context:
-        context.prec = 60
-        return Decimal(numerator) / Decimal(denominator)
+    exact = _fraction(numerator) / denominator
+    return {"numerator": exact.numerator, "denominator": exact.denominator}
+
+
+def _exact_value(value):
+    if value is None:
+        return None
+    _exact_keys(value, ("numerator", "denominator"))
+    numerator = value["numerator"]
+    denominator = value["denominator"]
+    if (
+        isinstance(numerator, bool) or not isinstance(numerator, int)
+        or isinstance(denominator, bool) or not isinstance(denominator, int)
+        or denominator <= 0
+    ):
+        raise SchemaError("INVALID_EXACT_RATIO")
+    return Fraction(numerator, denominator)
+
+
+def _add_exact_ratios(aggregate):
+    aggregate["tokens_per_accepted_exact"] = _exact_ratio(
+        aggregate["total_tokens"], aggregate["accepted_count"],
+    )
+    aggregate["cost_per_accepted_exact"] = _exact_ratio(
+        aggregate["total_cost"], aggregate["accepted_count"],
+    )
+    for nested in aggregate["by_task_class"].values():
+        _add_exact_ratios(nested)
+    for summary in aggregate["accepted_vs_rejected"].values():
+        summary["tokens_per_accepted_exact"] = _exact_ratio(
+            summary["total_tokens"], summary["accepted_count"],
+        )
+        summary["cost_per_accepted_exact"] = _exact_ratio(
+            summary["total_cost"], summary["accepted_count"],
+        )
+    return aggregate
 
 
 def _validate_frozen(manifest):
@@ -136,7 +187,7 @@ def _new_report(manifest, candidate_hash):
             "reliability_margin": thresholds["reliability_threshold"],
             "critical_workflows": "ZERO_REGRESSION",
             "lower_risk_task_ids": copy.deepcopy(manifest["dataset"]["lower_risk_task_ids"]),
-            "prominent_warning": any(thresholds[key] != "1" and thresholds[key] != "1.0" and Decimal(thresholds[key]) != 1 for key in (
+            "prominent_warning": any(_fraction(thresholds[key]) != 1 for key in (
                 "quality_threshold", "completeness_threshold", "reliability_threshold",
             )),
         },
@@ -292,12 +343,16 @@ def _acceptance_gate(name, baseline_runs, candidate_runs, thresholds, critical):
     else:
         baseline = _rate(len({run["task_id"] for run in baseline_runs if run["outcome"] == "accepted"}), len(baseline_tasks))
         candidate = _rate(len({run["task_id"] for run in candidate_runs if run["outcome"] == "accepted"}), len(candidate_tasks))
-    threshold = Decimal(thresholds[name + "_threshold"])
+    threshold = _fraction(thresholds[name + "_threshold"])
     required = baseline if critical else baseline * threshold
     return {
         "status": "PASS" if candidate >= required else "FAIL",
         "baseline_rate": _decimal_text(baseline), "candidate_rate": _decimal_text(candidate),
-        "required_rate": _decimal_text(required), "critical_zero_regression": critical,
+        "required_rate": _decimal_text(required),
+        "baseline_rate_exact": _exact_ratio(baseline, 1),
+        "candidate_rate_exact": _exact_ratio(candidate, 1),
+        "required_rate_exact": _exact_ratio(required, 1),
+        "critical_zero_regression": critical,
         "reasons": [] if candidate >= required else ["CANDIDATE_BELOW_FROZEN_THRESHOLD"],
     }
 
@@ -316,16 +371,34 @@ def _verification_gate(runs):
     }
 
 
+def _ci_binding_unknown(run):
+    ci = run["ci"]
+    return (
+        _is_missing(ci)
+        or ci["outcome"] == "UNKNOWN"
+        or "ci" in run["missing_data"]
+        or "final_commit" in run["missing_data"]
+        or _is_missing(ci["checked_commit"])
+        or _is_missing(run["final_commit"])
+        or ci["checked_commit"] != run["final_commit"]
+    )
+
+
 def _ci_gate(baseline_runs, candidate_runs, required):
     runs = baseline_runs + candidate_runs
-    if any(_is_missing(run["ci"]) or run["ci"]["outcome"] == "UNKNOWN" for run in runs):
-        return {"status": "UNKNOWN", "required": required, "reasons": ["CI_NOT_RECORDED"]}
+    if any(_ci_binding_unknown(run) for run in runs):
+        return {
+            "status": "UNKNOWN", "required": required,
+            "reasons": ["CI_NOT_RECORDED_OR_COMMIT_UNBOUND"],
+        }
     baseline = _rate(sum(run["ci"]["outcome"] == "PASS" for run in baseline_runs), len(baseline_runs))
     candidate = _rate(sum(run["ci"]["outcome"] == "PASS" for run in candidate_runs), len(candidate_runs))
     failed = candidate < baseline or (required and any(run["ci"]["outcome"] != "PASS" for run in candidate_runs))
     return {
         "status": "FAIL" if failed else "PASS", "required": required,
         "baseline_rate": _decimal_text(baseline), "candidate_rate": _decimal_text(candidate),
+        "baseline_rate_exact": _exact_ratio(baseline, 1),
+        "candidate_rate_exact": _exact_ratio(candidate, 1),
         "reasons": ["REQUIRED_CI_OR_CI_NON_REGRESSION_FAILED"] if failed else [],
     }
 
@@ -354,16 +427,16 @@ def _reliability_gate(baseline_runs, candidate_runs, thresholds, critical):
         measurements[split] = values
     if missing:
         return {"status": "UNKNOWN", "reasons": ["RELIABILITY_MEASUREMENT_MISSING"], "missing": missing, "measurements": measurements}
-    threshold = Decimal(thresholds["reliability_threshold"])
+    threshold = _fraction(thresholds["reliability_threshold"])
     regressions = []
     for split, values in measurements.items():
         for key, pair in values.items():
             baseline, candidate = pair["baseline"], pair["candidate"]
             if critical or baseline == 0:
-                allowed = Decimal(baseline)
+                allowed = Fraction(baseline)
             else:
-                allowed = Decimal(baseline) / threshold
-            if Decimal(candidate) > allowed:
+                allowed = Fraction(baseline) / threshold
+            if candidate > allowed:
                 regressions.append(split + "." + key)
     return {
         "status": "FAIL" if regressions else "PASS", "regressions": regressions,
@@ -374,13 +447,33 @@ def _reliability_gate(baseline_runs, candidate_runs, thresholds, critical):
     }
 
 
+def _efficiency_detail(baseline, candidate):
+    baseline_exact = _exact_value(baseline["tokens_per_accepted_exact"])
+    candidate_exact = _exact_value(candidate["tokens_per_accepted_exact"])
+    reduction_exact = None
+    if baseline_exact is not None and candidate_exact is not None and baseline_exact != 0:
+        reduction_exact = 1 - candidate_exact / baseline_exact
+    return {
+        "baseline_tokens_per_accepted": baseline["tokens_per_accepted"],
+        "candidate_tokens_per_accepted": candidate["tokens_per_accepted"],
+        "reduction": _decimal_text(reduction_exact) if reduction_exact is not None else None,
+        "baseline_tokens_per_accepted_exact": _exact_ratio(baseline_exact, 1),
+        "candidate_tokens_per_accepted_exact": _exact_ratio(candidate_exact, 1),
+        "reduction_exact": _exact_ratio(reduction_exact, 1),
+        "numerator": "ALL_RUN_TOKENS",
+        "denominator": "ACCEPTED_RESULTS",
+    }
+
+
 def _efficiency(reductions, threshold):
-    known = all(item["reduction"] is not None for item in reductions.values())
+    threshold = _fraction(threshold)
+    known = all(item["reduction_exact"] is not None for item in reductions.values())
     if not known:
         return "UNKNOWN", []
     passes = {
-        split: Decimal(item["reduction"]) >= threshold
-        and Decimal(item["candidate_tokens_per_accepted"]) < Decimal(item["baseline_tokens_per_accepted"])
+        split: _exact_value(item["reduction_exact"]) >= threshold
+        and _exact_value(item["candidate_tokens_per_accepted_exact"])
+        < _exact_value(item["baseline_tokens_per_accepted_exact"])
         for split, item in reductions.items()
     }
     if len(set(passes.values())) != 1:
@@ -388,10 +481,43 @@ def _efficiency(reductions, threshold):
     return ("PASS" if passes["development"] else "FAIL"), ([] if passes["development"] else ["FROZEN_MEANINGFUL_TOKEN_REDUCTION_NOT_MET"])
 
 
+def _timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
+
+
+def _max_actual_overlap(runs):
+    if not runs:
+        return None
+    events = []
+    for run in runs:
+        if "timing" in run["missing_data"] or _is_missing(run["duration_ms"]):
+            return None
+        started = _timestamp(run["started_at"])
+        finished = _timestamp(run["finished_at"])
+        if started is None or finished is None or finished < started:
+            return None
+        if (finished - started).total_seconds() * 1000 != run["duration_ms"]:
+            return None
+        events.append((started, 1))
+        events.append((finished, -1))
+    current = 0
+    maximum = 0
+    for _time, delta in sorted(events, key=lambda event: (event[0], event[1])):
+        current += delta
+        maximum = max(maximum, current)
+    return maximum or None
+
+
 def _campaign_budget(runs, usage, limits):
     aggregate = aggregate_arm(runs, usage)
     measured = {
-        "analyzer_calls": 1, "experiments": 1, "parallel_runs": 1,
+        "analyzer_calls": 1, "experiments": 1, "parallel_runs": _max_actual_overlap(runs),
         "retries": aggregate["retry_totals"]["total_retries"],
         "wall_seconds": None if aggregate["wall_time_ms_total"] is None else int((Decimal(aggregate["wall_time_ms_total"]) / 1000).to_integral_value(rounding=ROUND_CEILING)),
         "estimated_cost_micros": None if aggregate["total_cost"] is None else int((Decimal(aggregate["total_cost"]) * 1000000).to_integral_value(rounding=ROUND_CEILING)),
@@ -422,7 +548,7 @@ def _support_metric(name, runs, aggregate):
         accepted = {run["task_id"] for run in runs if run["outcome"] == "accepted"}
         value = _rate(len(accepted), len(tasks))
     elif name == "ci_pass_rate":
-        if any(_is_missing(run["ci"]) or run["ci"]["outcome"] == "UNKNOWN" for run in runs):
+        if any(_ci_binding_unknown(run) for run in runs):
             value = None
         else:
             value = _rate(sum(run["ci"]["outcome"] == "PASS" for run in runs), len(runs))
@@ -432,7 +558,7 @@ def _support_metric(name, runs, aggregate):
         value = None
     if value is None:
         return None
-    return _decimal_text(value) if isinstance(value, Decimal) else str(value)
+    return value if isinstance(value, Fraction) else str(value)
 
 
 def validate_candidate_support(manifest, runs, usage):
@@ -481,7 +607,7 @@ def validate_candidate_support(manifest, runs, usage):
         actual = _support_metric(metric["metric"], support_runs, aggregate)
         if actual is None:
             raise SchemaError("CANDIDATE_EVIDENCE_METRIC_NOT_RECOMPUTABLE")
-        if Decimal(actual) != Decimal(metric["value"]):
+        if _fraction(actual) != _fraction(metric["value"]):
             raise SchemaError("CANDIDATE_EVIDENCE_METRIC_MISMATCH")
     magnitude = candidate["measured_magnitude"]
     if magnitude["label"] != "UNKNOWN":
@@ -491,9 +617,42 @@ def validate_candidate_support(manifest, runs, usage):
         actual = _support_metric(metric_name, support_runs, aggregate)
         if actual is None:
             raise SchemaError("CANDIDATE_MEASURED_MAGNITUDE_NOT_RECOMPUTABLE")
-        if Decimal(actual) != Decimal(magnitude["value"]):
+        if _fraction(actual) != _fraction(magnitude["value"]):
             raise SchemaError("CANDIDATE_MEASURED_MAGNITUDE_MISMATCH")
     return {"status": "VALID", "analysis_run_ids": sorted(support_id_set)}
+
+
+def _determine_verdict(report):
+    quality_gates = ("verification", "ci", "quality", "completeness", "reliability")
+    failed_quality = [name for name in quality_gates if report["gates"][name]["status"] == "FAIL"]
+    demonstrated_regression = any(
+        name not in ("quality", "completeness") for name in failed_quality
+    ) or any(
+        report["gates"][name]["splits"][split]["status"] == "FAIL"
+        and report["arms"][split]["candidate"]["accepted_count"] > 0
+        for name in ("quality", "completeness") if name in failed_quality
+        for split in ("development", "holdout")
+    )
+    zero_accepted = any(
+        report["arms"][split][arm]["accepted_count"] == 0
+        for split in ("development", "holdout") for arm in ("baseline", "candidate")
+    )
+    efficiency_status = report["gates"]["efficiency"]["status"]
+    if report["gates"]["safety"]["status"] == "FAIL":
+        return "REJECTED_SAFETY_VIOLATION"
+    if demonstrated_regression:
+        return "REJECTED_QUALITY_REGRESSION"
+    if report["gates"]["sample_adequacy"]["status"] != "PASS" or zero_accepted:
+        return "INCONCLUSIVE"
+    if efficiency_status == "INCONCLUSIVE":
+        return "INCONCLUSIVE"
+    if any(report["gates"][name]["status"] != "PASS" for name in ("safety", *quality_gates)):
+        return "INCONCLUSIVE"
+    if efficiency_status == "UNKNOWN":
+        return "INCONCLUSIVE"
+    if efficiency_status == "FAIL":
+        return "REJECTED_INSUFFICIENT_EFFICIENCY_GAIN"
+    return "ELIGIBLE_FOR_HUMAN_REVIEW"
 
 
 def compare_experiment(manifest, runs, usage):
@@ -504,8 +663,8 @@ def compare_experiment(manifest, runs, usage):
         canonical_usage = [validate_token_usage(record) for record in usage]
         _validate_records(manifest, canonical_runs, canonical_usage)
         thresholds = manifest["thresholds"]
-        quality_margins = [Decimal(thresholds[key]) for key in ("quality_threshold", "completeness_threshold", "reliability_threshold")]
-        efficiency_threshold = Decimal(thresholds["efficiency_threshold"])
+        quality_margins = [_fraction(thresholds[key]) for key in ("quality_threshold", "completeness_threshold", "reliability_threshold")]
+        efficiency_threshold = _fraction(thresholds["efficiency_threshold"])
         if any(value <= 0 or value > 1 for value in quality_margins) or not 0 <= efficiency_threshold < 1:
             raise SchemaError("INVALID_FROZEN_GATE_THRESHOLD")
         report = _new_report(manifest, candidate_hash)
@@ -527,23 +686,12 @@ def compare_experiment(manifest, runs, usage):
         for arm in ("baseline", "candidate"):
             selected_runs, selected_usage = _selected(canonical_runs, canonical_usage, split, arm)
             evaluation_runs[split][arm] = selected_runs
-            report["arms"][split][arm] = aggregate_arm(selected_runs, selected_usage)
+            report["arms"][split][arm] = _add_exact_ratios(aggregate_arm(selected_runs, selected_usage))
             report["sample_size"][split][arm] = _sample(selected_runs, thresholds)
             all_critical.extend(run["task_id"] not in lower_risk_tasks for run in selected_runs)
         baseline = report["arms"][split]["baseline"]
         candidate = report["arms"][split]["candidate"]
-        baseline_ratio = baseline["tokens_per_accepted"]
-        candidate_ratio = candidate["tokens_per_accepted"]
-        reduction = None
-        if baseline_ratio is not None and candidate_ratio is not None and Decimal(baseline_ratio) != 0:
-            reduction = _decimal_text(1 - Decimal(candidate_ratio) / Decimal(baseline_ratio))
-        report["efficiency"][split] = {
-            "baseline_tokens_per_accepted": baseline_ratio,
-            "candidate_tokens_per_accepted": candidate_ratio,
-            "reduction": reduction,
-            "numerator": "ALL_RUN_TOKENS",
-            "denominator": "ACCEPTED_RESULTS",
-        }
+        report["efficiency"][split] = _efficiency_detail(baseline, candidate)
     critical = any(all_critical)
 
     verification_runs = [run for split in evaluation_runs.values() for arm in split.values() for run in arm]
@@ -567,7 +715,11 @@ def compare_experiment(manifest, runs, usage):
             "critical_zero_regression": critical,
             "splits": {split: result for split, result in gate_results},
         }
-        combined.update({key: gate_results[-1][1][key] for key in ("baseline_rate", "candidate_rate") if key in gate_results[-1][1]})
+        combined.update({
+            key: gate_results[-1][1][key]
+            for key in ("baseline_rate", "candidate_rate", "baseline_rate_exact", "candidate_rate_exact")
+            if key in gate_results[-1][1]
+        })
         if failed:
             combined["reasons"] = ["HOLDOUT_OR_DEVELOPMENT_REGRESSION"]
         elif unknown:
@@ -591,7 +743,10 @@ def compare_experiment(manifest, runs, usage):
         for arm, sample in arms.items():
             inadequate.extend(split + "." + arm + "." + key for key in sample["inadequate"])
             aggregate = report["arms"][split][arm]
-            if any(aggregate["missing_data"][key] for key in ("usage", "timing", "retries", "human_interventions", "acceptance", "ci")):
+            if (
+                any(aggregate["missing_data"][key] for key in ("usage", "timing", "retries", "human_interventions", "acceptance", "ci"))
+                or any(_ci_binding_unknown(run) for run in evaluation_runs[split][arm])
+            ):
                 missing_samples.append(split + "." + arm)
     sample_reasons = []
     if inadequate:
@@ -626,48 +781,20 @@ def compare_experiment(manifest, runs, usage):
         quality = report["gates"]["quality"]["splits"][split]
         efficiency = report["efficiency"][split]
         quality_improved = (
-            quality.get("candidate_rate") is not None
-            and Decimal(quality["candidate_rate"]) > Decimal(quality["baseline_rate"])
+            quality.get("candidate_rate_exact") is not None
+            and _exact_value(quality["candidate_rate_exact"]) > _exact_value(quality["baseline_rate_exact"])
         )
         token_increase = (
-            efficiency["candidate_tokens_per_accepted"] is not None
-            and efficiency["baseline_tokens_per_accepted"] is not None
-            and Decimal(efficiency["candidate_tokens_per_accepted"]) > Decimal(efficiency["baseline_tokens_per_accepted"])
+            efficiency["candidate_tokens_per_accepted_exact"] is not None
+            and efficiency["baseline_tokens_per_accepted_exact"] is not None
+            and _exact_value(efficiency["candidate_tokens_per_accepted_exact"])
+            > _exact_value(efficiency["baseline_tokens_per_accepted_exact"])
         )
         if quality_improved and token_increase:
             report["classification"] = "QUALITY_CANDIDATE_NOT_EFFICIENCY"
             break
 
-    quality_gates = ("verification", "ci", "quality", "completeness", "reliability")
-    failed_quality = [name for name in quality_gates if report["gates"][name]["status"] == "FAIL"]
-    demonstrated_regression = any(
-        name not in ("quality", "completeness") for name in failed_quality
-    ) or any(
-        report["gates"][name]["splits"][split]["status"] == "FAIL"
-        and report["arms"][split]["candidate"]["accepted_count"] > 0
-        for name in ("quality", "completeness") if name in failed_quality
-        for split in ("development", "holdout")
-    )
-    zero_accepted = any(
-        report["arms"][split][arm]["accepted_count"] == 0
-        for split in ("development", "holdout") for arm in ("baseline", "candidate")
-    )
-    if report["gates"]["safety"]["status"] == "FAIL":
-        verdict = "REJECTED_SAFETY_VIOLATION"
-    elif demonstrated_regression:
-        verdict = "REJECTED_QUALITY_REGRESSION"
-    elif report["gates"]["sample_adequacy"]["status"] != "PASS" or zero_accepted:
-        verdict = "INCONCLUSIVE"
-    elif efficiency_status == "INCONCLUSIVE":
-        verdict = "INCONCLUSIVE"
-    elif any(report["gates"][name]["status"] != "PASS" for name in ("safety", "verification", "ci", "quality", "completeness", "reliability")):
-        verdict = "INCONCLUSIVE"
-    elif efficiency_status == "UNKNOWN":
-        verdict = "INCONCLUSIVE"
-    elif efficiency_status == "FAIL":
-        verdict = "REJECTED_INSUFFICIENT_EFFICIENCY_GAIN"
-    else:
-        verdict = "ELIGIBLE_FOR_HUMAN_REVIEW"
+    verdict = _determine_verdict(report)
     report["verdict"] = verdict
     if verdict not in ("INVALID_EXPERIMENT", "INCONCLUSIVE"):
         report["candidate"]["status"] = "OFFLINE_EVALUATED"
@@ -739,8 +866,14 @@ def _consume_global_holdout(manifest, destination):
     _exclusive_write(destination / "holdout-ledger.json", canonical_json(copied))
 
 
-def stage_manifest(manifest, run_id):
-    """Freeze candidate and manifest and consume holdout before any holdout open."""
+def stage_manifest(manifest, run_id, support_runs, support_usage):
+    """Validate manifest and real support, then consume before holdout open."""
+    _validate_manifest(manifest)
+    if not isinstance(support_runs, list) or not isinstance(support_usage, list):
+        raise SchemaError("ARRAY_REQUIRED")
+    if any(run.get("split") not in ("analysis", "development") for run in support_runs):
+        raise SchemaError("HOLDOUT_NOT_ALLOWED_BEFORE_STAGING")
+    validate_candidate_support(manifest, support_runs, support_usage)
     destination = _new_run_directory(run_id)
     frozen = freeze_manifest(manifest, destination / "manifest.json")
     if frozen["experiment_id"] != run_id:
@@ -770,7 +903,8 @@ EVIDENCE_FIELDS = (
 )
 AGGREGATE_FIELDS = (
     "run_count", "accepted_count", "token_totals", "total_tokens", "total_cost",
-    "tokens_per_accepted", "cost_per_accepted", "label", "attempted_run_count",
+    "tokens_per_accepted", "cost_per_accepted", "tokens_per_accepted_exact", "cost_per_accepted_exact",
+    "label", "attempted_run_count",
     "outcome_counts", "failure_count", "abandonment_count", "timed_out_count",
     "wall_time_ms", "wall_time_ms_total", "retry_totals", "intervention_totals",
     "missing_data", "usage_complete", "agent_totals", "retry_usage", "by_task_class",
@@ -824,6 +958,7 @@ def _validate_aggregate_schema(aggregate):
         _closed(summary, (
             "run_count", "accepted_count", "token_totals", "total_tokens", "total_cost",
             "tokens_per_accepted", "cost_per_accepted",
+            "tokens_per_accepted_exact", "cost_per_accepted_exact",
         ))
         _closed(summary["token_totals"], TOKEN_TOTAL_FIELDS)
     _closed(aggregate["fact_labels"], (
@@ -852,9 +987,18 @@ def _validate_evaluation_schema(arms, samples, gates, efficiency, budgets):
     gate_optional = {
         "safety": ("safety_floors", "exceeded", "unknown"),
         "verification": ("basis", "actual_verification_json"),
-        "ci": ("required", "baseline_rate", "candidate_rate"),
-        "quality": ("critical_zero_regression", "splits", "baseline_rate", "candidate_rate"),
-        "completeness": ("critical_zero_regression", "splits", "baseline_rate", "candidate_rate"),
+        "ci": (
+            "required", "baseline_rate", "candidate_rate",
+            "baseline_rate_exact", "candidate_rate_exact",
+        ),
+        "quality": (
+            "critical_zero_regression", "splits", "baseline_rate", "candidate_rate",
+            "baseline_rate_exact", "candidate_rate_exact",
+        ),
+        "completeness": (
+            "critical_zero_regression", "splits", "baseline_rate", "candidate_rate",
+            "baseline_rate_exact", "candidate_rate_exact",
+        ),
         "reliability": (
             "regressions", "missing", "measurements", "out_of_scope_edits", "missed_findings",
         ),
@@ -867,7 +1011,9 @@ def _validate_evaluation_schema(arms, samples, gates, efficiency, budgets):
             _closed(gate["splits"], ("development", "holdout"))
             for result in gate["splits"].values():
                 _closed(result, ("status", "reasons"), (
-                    "baseline_rate", "candidate_rate", "required_rate", "critical_zero_regression",
+                    "baseline_rate", "candidate_rate", "required_rate",
+                    "baseline_rate_exact", "candidate_rate_exact", "required_rate_exact",
+                    "critical_zero_regression",
                 ))
     reliability = gates["reliability"]
     if "measurements" in reliability:
@@ -884,14 +1030,16 @@ def _validate_evaluation_schema(arms, samples, gates, efficiency, budgets):
         for result in efficiency.values():
             _closed(result, (
                 "baseline_tokens_per_accepted", "candidate_tokens_per_accepted", "reduction",
-                "numerator", "denominator",
+                "baseline_tokens_per_accepted_exact", "candidate_tokens_per_accepted_exact",
+                "reduction_exact", "numerator", "denominator",
             ))
     if "splits" in gates["efficiency"]:
         _closed(gates["efficiency"]["splits"], ("development", "holdout"))
         for result in gates["efficiency"]["splits"].values():
             _closed(result, (
                 "baseline_tokens_per_accepted", "candidate_tokens_per_accepted", "reduction",
-                "numerator", "denominator",
+                "baseline_tokens_per_accepted_exact", "candidate_tokens_per_accepted_exact",
+                "reduction_exact", "numerator", "denominator",
             ))
     if budgets:
         _closed(budgets, ("run", "campaign"))
@@ -921,6 +1069,216 @@ def _validate_report_schema(report):
         report["arms"], report["sample_size"], report["gates"],
         report["efficiency"], report["budgets"],
     )
+
+
+def _integer_detail(value, positive=False):
+    return (
+        isinstance(value, int) and not isinstance(value, bool)
+        and value >= (1 if positive else 0)
+    )
+
+
+def _string_list(value, allowed=None):
+    return (
+        isinstance(value, list)
+        and all(isinstance(item, str) for item in value)
+        and len(set(value)) == len(value)
+        and value == sorted(value)
+        and (allowed is None or set(value) <= set(allowed))
+    )
+
+
+def _validate_aggregate_details(aggregate):
+    if (
+        not _integer_detail(aggregate["run_count"], positive=True)
+        or not _integer_detail(aggregate["accepted_count"])
+        or aggregate["accepted_count"] > aggregate["run_count"]
+        or aggregate["attempted_run_count"] != aggregate["run_count"]
+    ):
+        raise SchemaError("INVALID_EVALUATION_MEASUREMENT")
+    try:
+        enriched = _add_exact_ratios(copy.deepcopy(aggregate))
+    except (TypeError, ValueError, ArithmeticError):
+        raise SchemaError("INVALID_EXACT_RATIO") from None
+    if enriched != aggregate:
+        raise SchemaError("INVALID_EXACT_RATIO")
+
+
+def _validate_budget_result(result, dimensions, limits):
+    if result["limits"] != limits:
+        raise SchemaError("INVALID_BUDGET_DETAIL")
+    if not _string_list(result["exceeded"], dimensions) or not _string_list(result["unknown"], dimensions):
+        raise SchemaError("INVALID_BUDGET_DETAIL")
+    if set(result["exceeded"]) & set(result["unknown"]):
+        raise SchemaError("INVALID_BUDGET_DETAIL")
+    expected = "FAIL" if result["exceeded"] else ("UNKNOWN" if result["unknown"] else "PASS")
+    if result["status"] != expected:
+        raise SchemaError("INVALID_BUDGET_DETAIL")
+    for key in dimensions:
+        value = result["measured"][key]
+        if value is not None and key != "cost" and not _integer_detail(value):
+            raise SchemaError("INVALID_BUDGET_DETAIL")
+
+
+def _validate_decision_integrity(report):
+    verdict = report["verdict"]
+    manifest = report["manifest"]
+    complete = all((report["arms"], report["sample_size"], report["efficiency"], report["budgets"]))
+    expected_blank = _new_report(manifest, manifest["candidate"]["sha256"])
+    if verdict == "INVALID_EXPERIMENT":
+        if (
+            complete or any((report["arms"], report["sample_size"], report["efficiency"], report["budgets"]))
+            or len(report["errors"]) != 1 or not isinstance(report["errors"][0], str)
+            or report["gates"] != expected_blank["gates"]
+        ):
+            raise SchemaError("INVALID_VERDICT_DETAIL")
+        return
+    if not complete:
+        if verdict != "INCONCLUSIVE" and verdict not in (
+            "ELIGIBLE_FOR_HUMAN_REVIEW", "REJECTED_QUALITY_REGRESSION",
+            "REJECTED_INSUFFICIENT_EFFICIENCY_GAIN", "REJECTED_SAFETY_VIOLATION",
+        ):
+            raise SchemaError("INVALID_VERDICT_DETAIL")
+        if verdict != "INCONCLUSIVE":
+            raise SchemaError("INCOMPLETE_EVALUATION_MEASUREMENTS")
+        expected_blank["errors"] = ["INSUFFICIENT_GENUINE_CANDIDATE_SUPPORT"]
+        expected_blank["gates"]["sample_adequacy"]["reasons"] = [
+            "INSUFFICIENT_GENUINE_CANDIDATE_SUPPORT",
+        ]
+        if (
+            any((report["arms"], report["sample_size"], report["efficiency"], report["budgets"]))
+            or report["errors"] != expected_blank["errors"]
+            or report["gates"] != expected_blank["gates"]
+        ):
+            raise SchemaError("INCOMPLETE_EVALUATION_MEASUREMENTS")
+        return
+    if any(not all((report["arms"][split], report["sample_size"][split], report["efficiency"][split])) for split in ("development", "holdout")):
+        raise SchemaError("INCOMPLETE_EVALUATION_MEASUREMENTS")
+    if report["errors"]:
+        if report["errors"] != ["HOLDOUT_CONTRADICTS_DEVELOPMENT"] or report["gates"]["efficiency"]["status"] != "INCONCLUSIVE":
+            raise SchemaError("INVALID_VERDICT_DETAIL")
+
+    for split in ("development", "holdout"):
+        for arm in ("baseline", "candidate"):
+            aggregate = report["arms"][split][arm]
+            sample = report["sample_size"][split][arm]
+            _validate_aggregate_details(aggregate)
+            repeats = sample["repeats_per_task"]
+            if (
+                not isinstance(repeats, dict) or not repeats
+                or any(not _integer_detail(value, positive=True) for value in repeats.values())
+                or sample["tasks"] != len(repeats)
+                or sample["runs"] != sum(repeats.values())
+                or sample["runs"] != aggregate["run_count"]
+                or not _integer_detail(sample["accepted_observations"])
+                or sample["accepted_observations"] > aggregate["accepted_count"]
+            ):
+                raise SchemaError("INVALID_SAMPLE_DETAIL")
+            thresholds = manifest["thresholds"]
+            inadequate = []
+            if sample["tasks"] < thresholds["min_tasks"]:
+                inadequate.append("min_tasks")
+            if min(repeats.values()) < thresholds["min_repeats"]:
+                inadequate.append("min_repeats")
+            if sample["accepted_observations"] < thresholds["min_accepted_observations"]:
+                inadequate.append("min_accepted_observations")
+            if sample["inadequate"] != inadequate:
+                raise SchemaError("INVALID_SAMPLE_DETAIL")
+        expected_efficiency = _efficiency_detail(
+            report["arms"][split]["baseline"], report["arms"][split]["candidate"],
+        )
+        if report["efficiency"][split] != expected_efficiency:
+            raise SchemaError("INVALID_EFFICIENCY_DETAIL")
+
+    allowed_statuses = {"PASS", "FAIL", "UNKNOWN"}
+    for name, gate in report["gates"].items():
+        statuses = allowed_statuses | ({"INCONCLUSIVE"} if name == "efficiency" else set())
+        if gate["status"] not in statuses or not isinstance(gate["reasons"], list) or any(not isinstance(reason, str) for reason in gate["reasons"]):
+            raise SchemaError("INVALID_GATE_DETAIL")
+        if (gate["status"] == "PASS") != (not gate["reasons"]):
+            raise SchemaError("INVALID_GATE_DETAIL")
+
+    efficiency = report["gates"]["efficiency"]
+    expected_status, expected_reasons = _efficiency(
+        report["efficiency"], manifest["thresholds"]["efficiency_threshold"],
+    )
+    if (
+        efficiency["threshold"] != manifest["thresholds"]["efficiency_threshold"]
+        or efficiency["splits"] != report["efficiency"]
+        or efficiency["status"] != expected_status
+        or efficiency["reasons"] != expected_reasons
+    ):
+        raise SchemaError("INVALID_EFFICIENCY_GATE")
+
+    for name in ("quality", "completeness"):
+        gate = report["gates"][name]
+        split_results = gate["splits"]
+        failed = any(result["status"] == "FAIL" for result in split_results.values())
+        unknown = any(result["status"] == "UNKNOWN" for result in split_results.values())
+        expected = "FAIL" if failed else ("UNKNOWN" if unknown else "PASS")
+        reasons = ["HOLDOUT_OR_DEVELOPMENT_REGRESSION"] if failed else (["ACCEPTANCE_NOT_RECORDED"] if unknown else [])
+        if gate["status"] != expected or gate["reasons"] != reasons:
+            raise SchemaError("INVALID_ACCEPTANCE_GATE")
+        for result in split_results.values():
+            expected_reasons = {
+                "PASS": [], "FAIL": ["CANDIDATE_BELOW_FROZEN_THRESHOLD"],
+                "UNKNOWN": ["ACCEPTANCE_NOT_RECORDED"],
+            }[result["status"]]
+            if result["reasons"] != expected_reasons:
+                raise SchemaError("INVALID_ACCEPTANCE_GATE")
+            if result["status"] != "UNKNOWN":
+                for key in ("baseline_rate_exact", "candidate_rate_exact", "required_rate_exact"):
+                    _exact_value(result[key])
+
+    ci = report["gates"]["ci"]
+    if ci["required"] != manifest["execution"]["ci"]["required"] or ci["reasons"] != {
+        "PASS": [], "FAIL": ["REQUIRED_CI_OR_CI_NON_REGRESSION_FAILED"],
+        "UNKNOWN": ["CI_NOT_RECORDED_OR_COMMIT_UNBOUND"],
+    }[ci["status"]]:
+        raise SchemaError("INVALID_CI_GATE")
+    verification = report["gates"]["verification"]
+    if verification["reasons"] != ([] if verification["status"] == "PASS" else ["EXECUTION_VERIFICATION_REFERENCE_MISSING"]):
+        raise SchemaError("INVALID_VERIFICATION_GATE")
+    reliability = report["gates"]["reliability"]
+    regressions = reliability.get("regressions", [])
+    missing = reliability.get("missing", [])
+    expected = "FAIL" if regressions else ("UNKNOWN" if missing else "PASS")
+    reasons = ["RELIABILITY_REGRESSION"] if regressions else (["RELIABILITY_MEASUREMENT_MISSING"] if missing else [])
+    if reliability["status"] != expected or reliability["reasons"] != reasons:
+        raise SchemaError("INVALID_RELIABILITY_GATE")
+
+    run_budgets = report["budgets"]["run"]
+    for result in run_budgets.values():
+        _validate_budget_result(result, BUDGET_DIMENSIONS, manifest["run_budgets"])
+    campaign = report["budgets"]["campaign"]
+    _validate_budget_result(campaign, CAMPAIGN_BUDGET_DIMENSIONS, manifest["campaign_budgets"])
+    exceeded = sorted({key for result in (*run_budgets.values(), campaign) for key in result["exceeded"]})
+    unknown = sorted({key for result in (*run_budgets.values(), campaign) for key in result["unknown"]})
+    safety = report["gates"]["safety"]
+    expected = "FAIL" if exceeded else ("UNKNOWN" if unknown else "PASS")
+    reasons = ["FROZEN_BUDGET_EXCEEDED"] if exceeded else (["BUDGET_MEASUREMENT_MISSING"] if unknown else [])
+    if (
+        safety["status"] != expected or safety["reasons"] != reasons
+        or safety["exceeded"] != exceeded or safety["unknown"] != unknown
+        or safety["safety_floors"] != "PASS"
+    ):
+        raise SchemaError("INVALID_SAFETY_GATE")
+
+    sample = report["gates"]["sample_adequacy"]
+    expected_inadequate = sorted({key for split in report["sample_size"].values() for arm in split.values() for key in arm["inadequate"]})
+    expected_paths = [
+        split + "." + arm + "." + key
+        for split, arms in report["sample_size"].items()
+        for arm, value in arms.items() for key in value["inadequate"]
+    ]
+    if (
+        sample["inadequate"] != expected_inadequate
+        or sample["inadequate_samples"] != expected_paths
+        or sample["status"] != ("UNKNOWN" if sample["reasons"] else "PASS")
+    ):
+        raise SchemaError("INVALID_SAMPLE_GATE")
+    if _determine_verdict(report) != verdict:
+        raise SchemaError("VERDICT_GATE_MISMATCH")
 
 
 def _validate_report(report, run_id):
@@ -987,6 +1345,7 @@ def _validate_report(report, run_id):
                 raise SchemaError("SENSITIVE_ARTIFACT_CONTENT")
     check(report)
     _validate_report_schema(report)
+    _validate_decision_integrity(report)
 
 
 def _diff(report):
@@ -1004,8 +1363,8 @@ def _diff(report):
     return "\n".join(lines).encode("utf-8")
 
 
-def write_staged_artifacts(report, destination):
-    """Finish a previously frozen directory without replacing its manifest/ledger."""
+def _write_staged_artifacts(report, destination):
+    """Finish an internally computed report in its bound staging directory."""
     run_id = report.get("experiment_id") if isinstance(report, dict) else None
     _validate_report(report, run_id)
     destination = Path(destination)
@@ -1070,9 +1429,23 @@ def write_staged_artifacts(report, destination):
     return destination
 
 
-def write_artifacts(report, run_id):
-    """Create one new contained, uninstalled proposal; never overwrite or promote."""
-    run_id = _identifier(run_id)
-    _validate_report(report, run_id)
-    destination = _stage_frozen(report["manifest"], run_id)
-    return write_staged_artifacts(report, destination)
+def _compare_and_write_staged(manifest, runs, usage, destination):
+    report = compare_experiment(manifest, runs, usage)
+    return report, _write_staged_artifacts(report, destination)
+
+
+def evaluate_and_write(manifest, runs, usage, run_id=None):
+    """Evaluate canonical records and persist only the internally resulting report."""
+    _validate_frozen(manifest)
+    run_id = manifest["experiment_id"] if run_id is None else _identifier(run_id)
+    if run_id != manifest["experiment_id"]:
+        raise SchemaError("EXPERIMENT_ID_MISMATCH")
+    canonical_runs = [validate_run_record(run) for run in runs]
+    canonical_usage = [validate_token_usage(record) for record in usage]
+    _validate_records(manifest, canonical_runs, canonical_usage)
+    support_runs = [run for run in canonical_runs if run["split"] in ("analysis", "development")]
+    support_ids = {run["run_id"] for run in support_runs}
+    support_usage = [record for record in canonical_usage if record["run_id"] in support_ids]
+    validate_candidate_support(manifest, support_runs, support_usage)
+    destination = _stage_frozen(manifest, run_id)
+    return _compare_and_write_staged(manifest, canonical_runs, canonical_usage, destination)

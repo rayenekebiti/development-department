@@ -1,5 +1,6 @@
 import copy
 import contextlib
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import io
@@ -13,11 +14,12 @@ from unittest import mock
 from optimize.candidates import INTERVENTION_CLASSES, build_candidate
 from optimize.experiments import (
     VERDICTS,
+    _validate_report,
+    _write_staged_artifacts,
     compare_experiment,
+    evaluate_and_write,
     rehash_report,
     stage_manifest,
-    write_artifacts,
-    write_staged_artifacts,
 )
 from optimize.manifests import canonical_json, consume_holdout, freeze_manifest
 from optimize.schemas import (
@@ -115,10 +117,14 @@ class SyntheticExperiment(unittest.TestCase):
         self.usage.extend(self.arm_usage("development", "candidate"))
         self.usage.extend(self.arm_usage("holdout", "control"))
         self.usage.extend(self.arm_usage("holdout", "candidate"))
-        for run in self.runs:
+        started = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for index, run in enumerate(self.runs):
             run["base_commit"] = self.manifest["base_commit"]
             run["model"] = self.manifest["agents"]["team-lead"]["model_id"]
             run["effort"] = self.manifest["agents"]["team-lead"]["effort"]
+            run["started_at"] = (started + timedelta(seconds=index)).isoformat()
+            run["finished_at"] = (started + timedelta(seconds=index + 1)).isoformat()
+            run["duration_ms"] = 1000
         self.freeze()
 
     def tearDown(self):
@@ -174,6 +180,11 @@ class SyntheticExperiment(unittest.TestCase):
 
     def compare(self):
         return compare_experiment(self.frozen, self.runs, self.usage)
+
+    def support_records(self):
+        runs = [run for run in self.runs if run["split"] in ("analysis", "development")]
+        ids = {run["run_id"] for run in runs}
+        return runs, [record for record in self.usage if record["run_id"] in ids]
 
     def reject_run(self, run):
         run["outcome"] = "rejected"
@@ -279,9 +290,8 @@ class ComparisonTests(SyntheticExperiment):
         report["candidate"]["status"] = "UNVALIDATED"
         report["candidate"]["validation_status"] = "UNVALIDATED"
         rehash_report(report)
-        with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
-            with self.assertRaises(SchemaError):
-                write_artifacts(report, self.frozen["experiment_id"])
+        with self.assertRaises(SchemaError):
+            _validate_report(report, self.frozen["experiment_id"])
 
     def test_critical_workflows_have_zero_regression_and_lower_risk_margins_are_prominent(self):
         self.manifest["thresholds"].update(
@@ -419,7 +429,12 @@ class BudgetTests(SyntheticExperiment):
                 if key == "retries":
                     for split in ("development", "holdout"):
                         next(run for run in self.runs if run["run_id"] == "%s-candidate-task-1-1" % split)["retries"] = 1
-                self.manifest["campaign_budgets"][key] = 0
+                if key == "parallel_runs":
+                    first, second = self.runs[:2]
+                    second["started_at"] = first["started_at"]
+                    second["finished_at"] = first["finished_at"]
+                else:
+                    self.manifest["campaign_budgets"][key] = 0
                 self.freeze()
                 report = self.compare()
                 self.assertEqual(report["verdict"], "REJECTED_SAFETY_VIOLATION")
@@ -447,7 +462,9 @@ class ArtifactTests(SyntheticExperiment):
         report = self.compare()
         runs_root = self.root / "runs"
         with mock.patch("optimize.experiments.RUNS_ROOT", runs_root):
-            destination = write_artifacts(report, self.frozen["experiment_id"])
+            report, destination = evaluate_and_write(
+                self.frozen, self.runs, self.usage, self.frozen["experiment_id"],
+            )
             expected = {
                 "manifest.json", "holdout-ledger.json", "evidence.json", "report.json",
                 "proposal.diff", "limitations.md", "rollback.md", "candidate/candidate.json",
@@ -469,10 +486,10 @@ class ArtifactTests(SyntheticExperiment):
             self.assertIn("quality equivalence", (destination / "limitations.md").read_text(encoding="utf-8"))
             before = (destination / "report.json").read_bytes()
             with self.assertRaises(SchemaError):
-                write_artifacts(report, self.frozen["experiment_id"])
+                evaluate_and_write(self.frozen, self.runs, self.usage, self.frozen["experiment_id"])
             self.assertEqual((destination / "report.json").read_bytes(), before)
             with self.assertRaises(SchemaError):
-                write_artifacts(report, "../escape")
+                evaluate_and_write(self.frozen, self.runs, self.usage, "../escape")
         self.assertFalse((self.root / "agents").exists())
         self.assertFalse((self.root / "settings.json").exists())
 
@@ -484,41 +501,48 @@ class ArtifactTests(SyntheticExperiment):
         linked.symlink_to(real, target_is_directory=True)
         with mock.patch("optimize.experiments.RUNS_ROOT", linked):
             with self.assertRaises(SchemaError):
-                write_artifacts(report, self.frozen["experiment_id"])
+                evaluate_and_write(self.frozen, self.runs, self.usage, self.frozen["experiment_id"])
         runs_root = self.root / "runs"
         runs_root.mkdir()
         (runs_root / self.frozen["experiment_id"]).symlink_to(real, target_is_directory=True)
         with mock.patch("optimize.experiments.RUNS_ROOT", runs_root):
             with self.assertRaises(SchemaError):
-                write_artifacts(report, self.frozen["experiment_id"])
+                evaluate_and_write(self.frozen, self.runs, self.usage, self.frozen["experiment_id"])
 
     def test_candidate_delta_cannot_be_changed_after_offline_evaluation(self):
         report = self.compare()
         report["candidate"]["intervention"]["parameters"]["condition_id"] = "changed-condition"
         rehash_report(report)
-        with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
-            with self.assertRaises(SchemaError):
-                write_artifacts(report, self.frozen["experiment_id"])
+        with self.assertRaises(SchemaError):
+            _validate_report(report, self.frozen["experiment_id"])
 
     def test_staged_manifest_and_holdout_binding_must_match_report(self):
         report = self.compare()
         with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
-            _frozen, destination = stage_manifest(copy.deepcopy(self.manifest), self.frozen["experiment_id"])
+            support_runs, support_usage = self.support_records()
+            _frozen, destination = stage_manifest(
+                copy.deepcopy(self.manifest), self.frozen["experiment_id"],
+                support_runs, support_usage,
+            )
             (destination / "manifest.json").write_bytes(b"{}")
             with self.assertRaises(SchemaError):
-                write_staged_artifacts(report, destination)
+                _write_staged_artifacts(report, destination)
             self.assertFalse((destination / "report.json").exists())
 
         self.reset()
         report = self.compare()
         with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
-            _frozen, destination = stage_manifest(copy.deepcopy(self.manifest), self.frozen["experiment_id"])
+            support_runs, support_usage = self.support_records()
+            _frozen, destination = stage_manifest(
+                copy.deepcopy(self.manifest), self.frozen["experiment_id"],
+                support_runs, support_usage,
+            )
             ledger_path = destination / "holdout-ledger.json"
             ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
             ledger["consumptions"][0]["candidate_hash"] = "0" * 64
             ledger_path.write_bytes(canonical_json(ledger))
             with self.assertRaises(SchemaError):
-                write_staged_artifacts(report, destination)
+                _write_staged_artifacts(report, destination)
             self.assertFalse((destination / "candidate").exists())
 
     def test_changed_candidate_cannot_reuse_holdout_ledger(self):

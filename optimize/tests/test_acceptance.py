@@ -19,11 +19,11 @@ from optimize.adapters import verification_to_fragment
 from optimize.aggregation import aggregate_arm, check_run_budget
 from optimize.candidates import INTERVENTION_CLASSES, build_candidate
 from optimize.experiments import (
+    _validate_report,
+    _write_staged_artifacts,
     compare_experiment,
     rehash_report,
     stage_manifest,
-    write_artifacts,
-    write_staged_artifacts,
 )
 from optimize.manifests import freeze_manifest, validate_controlled_compare
 from optimize.schemas import (
@@ -486,9 +486,8 @@ class ArtifactAcceptanceTests(SyntheticExperiment):
                 report = self.compare()
                 report[key] = "SYNTHETIC_SECRET_CANARY"
                 rehash_report(report)
-                with mock.patch("optimize.experiments.RUNS_ROOT", self.root / ("runs-" + key)):
-                    with self.assertRaises(SchemaError) as caught:
-                        write_artifacts(report, self.frozen["experiment_id"])
+                with self.assertRaises(SchemaError) as caught:
+                    _validate_report(report, self.frozen["experiment_id"])
                 self.assertEqual(str(caught.exception), "SENSITIVE_ARTIFACT_FIELD")
 
     def test_non_http_url_canaries_are_also_rejected_from_artifacts(self):
@@ -497,9 +496,8 @@ class ArtifactAcceptanceTests(SyntheticExperiment):
                 report = self.compare()
                 report["synthetic_note"] = value
                 rehash_report(report)
-                with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "url-runs"):
-                    with self.assertRaises(SchemaError) as caught:
-                        write_artifacts(report, self.frozen["experiment_id"])
+                with self.assertRaises(SchemaError) as caught:
+                    _validate_report(report, self.frozen["experiment_id"])
                 self.assertEqual(str(caught.exception), "SENSITIVE_ARTIFACT_URL")
 
     def test_staged_symlink_output_is_rejected_without_touching_target(self):
@@ -507,12 +505,14 @@ class ArtifactAcceptanceTests(SyntheticExperiment):
         target = self.root / "synthetic-outside-target"
         target.write_text("do not overwrite", encoding="utf-8")
         with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
+            support_runs, support_usage = self.support_records()
             _frozen, destination = stage_manifest(
                 copy.deepcopy(self.manifest), self.frozen["experiment_id"],
+                support_runs, support_usage,
             )
             (destination / "evidence.json").symlink_to(target)
             with self.assertRaises(SchemaError):
-                write_staged_artifacts(report, destination)
+                _write_staged_artifacts(report, destination)
         self.assertEqual(target.read_text(encoding="utf-8"), "do not overwrite")
 
 

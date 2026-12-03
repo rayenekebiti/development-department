@@ -200,7 +200,11 @@ def _validate_intervention(intervention, manifest):
         matches = [skill for skill in skills if isinstance(skill, dict) and skill.get("skill_id") == skill_id]
         if not matches:
             raise SchemaError("UNDECLARED_SKILL")
-        if role_name in PROTECTED_ROLES or skill_id in role.get("required_skills", []) or matches[0].get("required", False):
+        if (
+            role_name in PROTECTED_ROLES
+            or skill_id in role.get("required_skills", [])
+            or any(skill.get("required", False) for skill in matches)
+        ):
             raise SchemaError("REQUIRED_SKILL_FLOOR")
     elif name == "delegation_handoff":
         policy_id = _identifier(parameters["handoff_policy_id"])

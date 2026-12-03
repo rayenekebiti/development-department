@@ -103,11 +103,12 @@ class JsonTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             validate_run_record(record)
 
-    def test_ci_commit_and_acceptance_outcome_must_match_run(self):
+    def test_ci_commit_mismatch_is_missing_and_acceptance_outcome_must_match_run(self):
         record = synthetic_run()
         record["ci"]["checked_commit"] = "c" * 40
-        with self.assertRaises(SchemaError):
-            validate_run_record(record)
+        validated = validate_run_record(record)
+        self.assertEqual(validated["ci"]["checked_commit"], "c" * 40)
+        self.assertIn("ci", validated["missing_data"])
         record = synthetic_run()
         record["acceptance"]["outcome"] = "REJECTED"
         with self.assertRaises(SchemaError):
