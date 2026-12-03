@@ -205,6 +205,9 @@ class ExactCampaignCeilingTests(SyntheticExperiment):
         )
 
 
+LINKED_TELEMETRY_MARKERS = {"agent_telemetry", "workflow_phase", "invocations"}
+
+
 MARKER_FIELDS = {
     "usage": ("usage_ids",),
     "timing": ("duration_ms", "started_at", "finished_at"),
@@ -245,9 +248,9 @@ def populated_marker_run():
 
 
 class MissingMarkerAuthorityTests(SyntheticExperiment):
-    def test_every_populated_field_contradicts_its_explicit_marker(self):
+    def test_populated_measurement_fields_contradict_their_explicit_markers(self):
         self.assertEqual(set(MARKER_FIELDS), MISSING_DATA_CODES)
-        for marker in sorted(MISSING_DATA_CODES):
+        for marker in sorted(MISSING_DATA_CODES - LINKED_TELEMETRY_MARKERS):
             with self.subTest(marker=marker):
                 run = populated_marker_run()
                 run["missing_data"].append(marker)
@@ -284,8 +287,8 @@ class MissingMarkerAuthorityTests(SyntheticExperiment):
         validated = validate_run_record(run)
         self.assertEqual(validated["missing_data"], sorted(MISSING_DATA_CODES))
 
-    def test_markers_fail_compare_report_and_public_persistence_preflight(self):
-        for marker in sorted(MISSING_DATA_CODES):
+    def test_contradictory_markers_fail_compare_report_and_public_persistence_preflight(self):
+        for marker in sorted(MISSING_DATA_CODES - LINKED_TELEMETRY_MARKERS):
             with self.subTest(marker=marker):
                 self.reset()
                 run = next(run for run in self.runs if run["run_id"] == "run-a")

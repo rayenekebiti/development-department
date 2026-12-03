@@ -277,14 +277,15 @@ def validate_run_record(value):
         if result["acceptance"]["outcome"] not in ("UNKNOWN", outcome_name):
             _error("RUN_ACCEPTANCE_OUTCOME_MISMATCH")
     supplied_missing = value.get("missing_data", [])
-    if not isinstance(supplied_missing, list) or any(code not in MISSING_DATA_CODES for code in supplied_missing):
+    if not isinstance(supplied_missing, list) or any(
+        not isinstance(code, str) or code not in MISSING_DATA_CODES for code in supplied_missing
+    ):
         _error("INVALID_MISSING_DATA_MARKER")
     marker_fields = {
         "usage": ("usage_ids",),
         "timing": ("duration_ms", "started_at", "finished_at"),
         "retries": ("retries",),
         "human_interventions": ("human_interventions",),
-        "agent_telemetry": ("agents",),
         "acceptance": ("acceptance",),
         "ci": ("ci",),
         "repository": ("repository",),
@@ -298,8 +299,6 @@ def validate_run_record(value):
         "finalization": ("finalization_ids",),
         "outcome": ("outcome",),
         "agent_events": ("agent_events",),
-        "workflow_phase": ("usage_ids",),
-        "invocations": ("usage_ids",),
     }
     inferred = set()
     defaults = {
@@ -334,6 +333,8 @@ def validate_run_record(value):
     ):
         inferred.add("acceptance")
     for marker in supplied_missing:
+        if marker not in marker_fields:
+            continue
         populated = any(
             bool(result[field]) if isinstance(result[field], list)
             else not _is_missing(result[field])

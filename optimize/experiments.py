@@ -215,6 +215,29 @@ def _invalid(manifest, candidate_hash, code):
     return _finish(report)
 
 
+def _reconcile_declared_runs(manifest, runs, reconciled_splits):
+    splits = manifest["dataset"]["splits"]
+    for split in reconciled_splits:
+        selected = [run for run in runs if run["split"] == split]
+        arms = {
+            name: [run for run in selected if (run["arm"] == name or (name == "baseline" and run["arm"] == "control"))]
+            for name in ("baseline", "candidate")
+        }
+        tasks = {}
+        for arm, arm_runs in arms.items():
+            expected = set(splits[split]["arms"][arm]["run_ids"])
+            if {run["run_id"] for run in arm_runs} != expected:
+                raise SchemaError("DECLARED_RUN_SET_MISMATCH")
+            tasks[arm] = Counter(run["task_id"] for run in arm_runs)
+            if arm_runs and set(tasks[arm]) != set(splits[split]["task_ids"]):
+                raise SchemaError("UNCONTROLLED_TASK_SET")
+        if all(splits[split]["arms"][arm]["run_ids"] for arm in arms) and tasks["baseline"] != tasks["candidate"]:
+            raise SchemaError("REPEAT_MULTIPLICITY_MISMATCH")
+        for field in ("base_commit", "repository"):
+            if selected and len({canonical_json(run[field]) for run in selected}) != 1:
+                raise SchemaError("UNCONTROLLED_RUN_CONFIGURATION")
+
+
 def _validate_records(manifest, runs, usage):
     run_ids = [run["run_id"] for run in runs]
     usage_ids = [record["usage_id"] for record in usage]
@@ -273,25 +296,7 @@ def _validate_records(manifest, runs, usage):
         ) or any(agent["role"] not in configurations[arm]["agents"] for agent in run["agents"]):
             raise SchemaError("UNCONTROLLED_RUN_IDENTITY")
 
-    for split in ("development", "holdout"):
-        selected = [run for run in runs if run["split"] == split]
-        arms = {
-            name: [run for run in selected if (run["arm"] == name or (name == "baseline" and run["arm"] == "control"))]
-            for name in ("baseline", "candidate")
-        }
-        for arm, arm_runs in arms.items():
-            expected = set(splits[split]["arms"][arm]["run_ids"])
-            if {run["run_id"] for run in arm_runs} != expected:
-                raise SchemaError("DECLARED_RUN_SET_MISMATCH")
-        baseline_tasks = Counter(run["task_id"] for run in arms["baseline"])
-        candidate_tasks = Counter(run["task_id"] for run in arms["candidate"])
-        if set(baseline_tasks) != set(splits[split]["task_ids"]):
-            raise SchemaError("UNCONTROLLED_TASK_SET")
-        if baseline_tasks != candidate_tasks:
-            raise SchemaError("REPEAT_MULTIPLICITY_MISMATCH")
-        for field in ("base_commit", "repository"):
-            if len({canonical_json(run[field]) for run in selected}) != 1:
-                raise SchemaError("UNCONTROLLED_RUN_CONFIGURATION")
+    _reconcile_declared_runs(manifest, runs, ("analysis", "development", "holdout"))
 
 
 def _selected(runs, usage, split, arm):
@@ -467,15 +472,24 @@ def _efficiency_detail(baseline, candidate):
 
 def _efficiency(reductions, threshold):
     threshold = _fraction(threshold)
-    known = all(item["reduction_exact"] is not None for item in reductions.values())
+    known = all(
+        item["reduction_exact"] is not None
+        or (
+            item["baseline_tokens_per_accepted_exact"] is not None
+            and item["candidate_tokens_per_accepted_exact"] is not None
+            and _exact_value(item["baseline_tokens_per_accepted_exact"]) == 0
+        )
+        for item in reductions.values()
+    )
     if not known:
         return "UNKNOWN", []
-    passes = {
-        split: _exact_value(item["reduction_exact"]) >= threshold
-        and _exact_value(item["candidate_tokens_per_accepted_exact"])
-        < _exact_value(item["baseline_tokens_per_accepted_exact"])
-        for split, item in reductions.items()
-    }
+    passes = {}
+    for split, item in reductions.items():
+        baseline = _exact_value(item["baseline_tokens_per_accepted_exact"])
+        candidate = _exact_value(item["candidate_tokens_per_accepted_exact"])
+        passes[split] = baseline != 0 and (
+            _exact_value(item["reduction_exact"]) >= threshold and candidate < baseline
+        )
     if len(set(passes.values())) != 1:
         return "INCONCLUSIVE", ["HOLDOUT_CONTRADICTS_DEVELOPMENT"]
     return ("PASS" if passes["development"] else "FAIL"), ([] if passes["development"] else ["FROZEN_MEANINGFUL_TOKEN_REDUCTION_NOT_MET"])
@@ -531,7 +545,13 @@ def _campaign_budget(runs, usage, limits):
     }
     unknown = sorted(key for key, value in measured.items() if value is None)
     if unknown:
-        return {"status": "UNKNOWN", "exceeded": [], "unknown": unknown, "measured": measured, "limits": copy.deepcopy(limits)}
+        exceeded = sorted(
+            key for key, value in measured.items() if value is not None and value > limits[key]
+        )
+        return {
+            "status": "FAIL" if exceeded else "UNKNOWN", "exceeded": exceeded,
+            "unknown": unknown, "measured": measured, "limits": copy.deepcopy(limits),
+        }
     result = check_budget(measured, limits)
     result["unknown"] = []
     return result
@@ -580,6 +600,7 @@ def validate_candidate_support(manifest, runs, usage):
         raise SchemaError("DUPLICATE_USAGE_ID")
     if any(record["run_id"] not in set(run_ids) for record in canonical_usage):
         raise SchemaError("CROSS_RUN_USAGE_REFERENCE")
+    _reconcile_declared_runs(manifest, canonical_runs, ("analysis", "development"))
 
     candidate = manifest.get("candidate", {})
     if not all(candidate.get(key) for key in ("analysis_run_ids", "evidence_refs", "evidence_metrics")):
@@ -882,12 +903,12 @@ def _consume_global_holdout(manifest, destination):
 
 def stage_manifest(manifest, run_id, support_runs, support_usage):
     """Validate manifest and real support, then consume before holdout open."""
-    _validate_manifest(manifest)
+    normalized = _validate_manifest(manifest)
     if not isinstance(support_runs, list) or not isinstance(support_usage, list):
         raise SchemaError("ARRAY_REQUIRED")
     if any(run.get("split") not in ("analysis", "development") for run in support_runs):
         raise SchemaError("HOLDOUT_NOT_ALLOWED_BEFORE_STAGING")
-    validate_candidate_support(manifest, support_runs, support_usage)
+    validate_candidate_support(normalized, support_runs, support_usage)
     destination = _new_run_directory(run_id)
     frozen = freeze_manifest(manifest, destination / "manifest.json")
     if frozen["experiment_id"] != run_id:
@@ -1456,6 +1477,7 @@ def evaluate_and_write(manifest, runs, usage, run_id=None):
         raise SchemaError("EXPERIMENT_ID_MISMATCH")
     canonical_runs = [validate_run_record(run) for run in runs]
     canonical_usage = [validate_token_usage(record) for record in usage]
+    validate_candidate_support(manifest, canonical_runs, canonical_usage)
     report = compare_experiment(manifest, canonical_runs, canonical_usage)
     _validate_report(report, run_id)
     if report["verdict"] == "INVALID_EXPERIMENT":
