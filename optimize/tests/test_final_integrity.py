@@ -9,12 +9,17 @@ from unittest import mock
 
 import optimize.experiments as experiments
 from optimize.candidates import build_candidate
-from optimize.experiments import _validate_report, compare_experiment, rehash_report
+from optimize.experiments import (
+    _campaign_budget, _validate_report, compare_experiment, rehash_report,
+)
 from optimize.manifests import freeze_manifest
-from optimize.schemas import SchemaError
+from optimize.schemas import (
+    MISSING_DATA_CODES, SchemaError, validate_run_record,
+)
 from optimize.tests.test_candidates import synthetic_candidate_manifest, synthetic_hypothesis
 from optimize.tests.test_experiments import SyntheticExperiment
-from optimize.tests.test_manifests import synthetic_manifest
+from optimize.tests.test_manifests import rehash_candidate, synthetic_manifest
+from optimize.tests.test_schemas import MISSING, synthetic_run, synthetic_usage
 
 
 class ExactEfficiencyDecisionTests(SyntheticExperiment):
@@ -82,9 +87,13 @@ class CiCommitBindingTests(SyntheticExperiment):
                 run = next(run for run in self.runs if run["run_id"] == "holdout-candidate-task-1-1")
                 mutate(run)
                 report = self.compare()
-                self.assertEqual(report["gates"]["ci"]["status"], "UNKNOWN")
-                self.assertEqual(report["gates"]["sample_adequacy"]["status"], "UNKNOWN")
-                self.assertEqual(report["verdict"], "INCONCLUSIVE")
+                if name.startswith("explicit-"):
+                    self.assertEqual(report["verdict"], "INVALID_EXPERIMENT")
+                    self.assertEqual(report["errors"], ["CONTRADICTORY_MISSING_DATA"])
+                else:
+                    self.assertEqual(report["gates"]["ci"]["status"], "UNKNOWN")
+                    self.assertEqual(report["gates"]["sample_adequacy"]["status"], "UNKNOWN")
+                    self.assertEqual(report["verdict"], "INCONCLUSIVE")
                 self.assertNotEqual(report["verdict"], "ELIGIBLE_FOR_HUMAN_REVIEW")
 
     def test_complete_matching_binding_preserves_ci_pass(self):
@@ -134,6 +143,209 @@ class ParallelBudgetIntegrityTests(SyntheticExperiment):
                 self.assertIn("parallel_runs", report["budgets"]["campaign"]["unknown"])
                 self.assertEqual(report["gates"]["safety"]["status"], "UNKNOWN")
                 self.assertEqual(report["verdict"], "INCONCLUSIVE")
+
+
+class ExactCampaignCeilingTests(SyntheticExperiment):
+    def test_fractional_cost_is_ceilings_after_exact_multiplication(self):
+        price = "10000000000000000000000000000500000"
+        exact_cost = "10000000000000000000000000000.5"
+        estimated_budget = 10000000000000000000000000000000000
+        for record in self.usage:
+            record["fresh_input_tokens"] = 0
+            record["pricing"].update(
+                fresh_input_per_million=price,
+                output_per_million="0",
+                cache_read_per_million="0",
+                cache_write_per_million="0",
+            )
+        analysis_usage = next(record for record in self.usage if record["run_id"] == "run-a")
+        analysis_usage.update(
+            fresh_input_tokens=1, output_tokens=0,
+            cache_read_tokens=0, cache_write_tokens=0,
+        )
+        self.manifest["token_accounting"]["prices"].update(
+            fresh_input_per_million=price,
+            output_per_million="0",
+            cache_read_per_million="0",
+            cache_write_per_million="0",
+        )
+        self.manifest["run_budgets"]["cost"] = exact_cost
+        self.manifest["campaign_budgets"]["estimated_cost_micros"] = estimated_budget
+        self.manifest["candidate"]["evidence_metrics"][0]["value"] = "1"
+        self.manifest["candidate"]["measured_magnitude"]["value"] = "1"
+        self.manifest["candidate"] = rehash_candidate(self.manifest["candidate"])
+        self.freeze()
+
+        report = self.compare()
+        run_budget = report["budgets"]["run"]["baseline"]
+        self.assertEqual(run_budget["measured"]["cost"], exact_cost)
+        self.assertEqual(run_budget["status"], "PASS")
+        self.assertEqual(
+            report["budgets"]["campaign"]["measured"]["estimated_cost_micros"],
+            int(price),
+        )
+        self.assertGreater(int(price), estimated_budget)
+        self.assertIn("estimated_cost_micros", report["gates"]["safety"]["exceeded"])
+        self.assertEqual(report["verdict"], "REJECTED_SAFETY_VIOLATION")
+        self.assertNotEqual(report["verdict"], "ELIGIBLE_FOR_HUMAN_REVIEW")
+
+    def test_wall_seconds_use_integer_ceiling_without_decimal_rounding(self):
+        run = synthetic_run()
+        milliseconds = 1000000000000000000000000000001
+        run.update(
+            duration_ms=milliseconds,
+            started_at=copy.deepcopy(MISSING),
+            finished_at=copy.deepcopy(MISSING),
+        )
+        result = _campaign_budget(
+            [run], [synthetic_usage()], self.manifest["campaign_budgets"],
+        )
+        self.assertEqual(
+            result["measured"]["wall_seconds"], (milliseconds + 999) // 1000,
+        )
+
+
+MARKER_FIELDS = {
+    "usage": ("usage_ids",),
+    "timing": ("duration_ms", "started_at", "finished_at"),
+    "retries": ("retries",),
+    "human_interventions": ("human_interventions",),
+    "agent_telemetry": ("agents",),
+    "acceptance": ("acceptance",),
+    "ci": ("ci",),
+    "repository": ("repository",),
+    "base_commit": ("base_commit",),
+    "final_commit": ("final_commit",),
+    "model": ("model",),
+    "effort": ("effort",),
+    "delegations": ("delegations",),
+    "later_defects": ("later_defects",),
+    "verification": ("verification_ids",),
+    "finalization": ("finalization_ids",),
+    "outcome": ("outcome",),
+    "agent_events": ("agent_events",),
+    "workflow_phase": ("usage_ids",),
+    "invocations": ("usage_ids",),
+}
+
+
+def populated_marker_run():
+    run = synthetic_run()
+    run.update(
+        repository="synthetic-repository",
+        agents=[{
+            "agent_id": "synthetic-lead", "role": "team-lead", "classification": "lead",
+        }],
+        agent_events=[{
+            "event_id": "synthetic-event", "agent_id": "synthetic-lead",
+            "event": "completed", "timestamp": "2026-01-01T00:00:00Z",
+        }],
+    )
+    return run
+
+
+class MissingMarkerAuthorityTests(SyntheticExperiment):
+    def test_every_populated_field_contradicts_its_explicit_marker(self):
+        self.assertEqual(set(MARKER_FIELDS), MISSING_DATA_CODES)
+        for marker in sorted(MISSING_DATA_CODES):
+            with self.subTest(marker=marker):
+                run = populated_marker_run()
+                run["missing_data"].append(marker)
+                with self.assertRaises(SchemaError) as caught:
+                    validate_run_record(run)
+                self.assertEqual(str(caught.exception), "CONTRADICTORY_MISSING_DATA")
+                self.assertNotIn("synthetic", str(caught.exception).lower())
+
+    def test_every_marker_is_supported_with_legitimate_missing_fields(self):
+        for marker in sorted(MISSING_DATA_CODES):
+            with self.subTest(marker=marker):
+                run = synthetic_run()
+                for field in MARKER_FIELDS[marker]:
+                    if field.endswith("_ids") or field in ("agents", "agent_events"):
+                        run[field] = []
+                    else:
+                        run[field] = copy.deepcopy(MISSING)
+                if marker == "outcome":
+                    run["acceptance"] = copy.deepcopy(MISSING)
+                run["missing_data"].append(marker)
+                validated = validate_run_record(run)
+                self.assertIn(marker, validated["missing_data"])
+
+        run = synthetic_run()
+        for field in set(MARKER_FIELDS["timing"]) | {
+            "retries", "human_interventions", "acceptance", "ci", "repository",
+            "base_commit", "final_commit", "model", "effort", "delegations",
+            "later_defects", "outcome",
+        }:
+            del run[field]
+        for field in ("usage_ids", "agents", "agent_events", "verification_ids", "finalization_ids"):
+            run[field] = []
+        run["missing_data"] = sorted(MISSING_DATA_CODES)
+        validated = validate_run_record(run)
+        self.assertEqual(validated["missing_data"], sorted(MISSING_DATA_CODES))
+
+    def test_markers_fail_compare_report_and_public_persistence_preflight(self):
+        for marker in sorted(MISSING_DATA_CODES):
+            with self.subTest(marker=marker):
+                self.reset()
+                run = next(run for run in self.runs if run["run_id"] == "run-a")
+                populated = populated_marker_run()
+                if marker == "repository":
+                    run["repository"] = populated["repository"]
+                if marker in ("agent_telemetry", "agent_events"):
+                    run["agents"] = populated["agents"]
+                if marker == "agent_events":
+                    run["agent_events"] = populated["agent_events"]
+                run["missing_data"].append(marker)
+                report = self.compare()
+                self.assertEqual(report["verdict"], "INVALID_EXPERIMENT")
+                self.assertEqual(report["errors"], ["CONTRADICTORY_MISSING_DATA"])
+                _validate_report(report, self.frozen["experiment_id"])
+                with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
+                    with self.assertRaises(SchemaError) as caught:
+                        experiments.evaluate_and_write(
+                            self.frozen, self.runs, self.usage, self.frozen["experiment_id"],
+                        )
+                self.assertEqual(str(caught.exception), "CONTRADICTORY_MISSING_DATA")
+                self.assertFalse((self.root / "runs").exists())
+
+
+class CrossRecordPreflightTests(SyntheticExperiment):
+    def assert_invalid_without_holdout_consumption(self, code):
+        report = self.compare()
+        self.assertEqual(report["verdict"], "INVALID_EXPERIMENT")
+        self.assertEqual(report["errors"], [code])
+        _validate_report(report, self.frozen["experiment_id"])
+        with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
+            with self.assertRaises(SchemaError) as caught:
+                experiments.evaluate_and_write(
+                    self.frozen, self.runs, self.usage, self.frozen["experiment_id"],
+                )
+        self.assertEqual(str(caught.exception), code)
+        self.assertFalse((self.root / "runs" / "holdout-ledgers").exists())
+        self.assertFalse((self.root / "runs" / self.frozen["experiment_id"]).exists())
+
+    def test_undeclared_holdout_usage_is_invalid_before_staging(self):
+        usage = next(
+            record for record in self.usage
+            if record["run_id"] == "holdout-candidate-task-1-1"
+        )
+        usage["usage_id"] = "synthetic-undeclared-usage"
+        self.assert_invalid_without_holdout_consumption("UNDECLARED_USAGE_LINKAGE")
+
+    def test_invalid_holdout_agent_attribution_is_invalid_before_staging(self):
+        usage = next(
+            record for record in self.usage
+            if record["run_id"] == "holdout-candidate-task-1-1"
+        )
+        usage.update(
+            scope="agent",
+            agent={
+                "agent_id": "synthetic-invented-agent", "role": "builder",
+                "classification": "subagent",
+            },
+        )
+        self.assert_invalid_without_holdout_consumption("INVALID_AGENT_ATTRIBUTION")
 
 
 class DuplicateSkillIntegrityTests(unittest.TestCase):
