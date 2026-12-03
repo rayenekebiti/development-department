@@ -72,10 +72,23 @@ def synthetic_manifest():
             "equivalence_version": "1", "equivalence_sha256": "8" * 64,
             "evaluator_sha256": "9" * 64, "test_sha256": "a" * 64,
             "splits": {
-                "analysis": {"run_ids": ["run-a"], "task_ids": ["task-a"]},
-                "development": {"run_ids": ["run-d"], "task_ids": ["task-d"]},
-                "holdout": {"run_ids": ["run-h"], "task_ids": ["task-h"]},
+                "analysis": {
+                    "run_ids": ["run-a"], "task_ids": ["task-a"],
+                    "arms": {"baseline": {"run_ids": ["run-a"]}, "candidate": {"run_ids": []}},
+                },
+                "development": {
+                    "run_ids": ["run-d"], "task_ids": ["task-d"],
+                    "arms": {"baseline": {"run_ids": ["run-d"]}, "candidate": {"run_ids": []}},
+                },
+                "holdout": {
+                    "run_ids": ["run-h"], "task_ids": ["task-h"],
+                    "arms": {"baseline": {"run_ids": ["run-h"]}, "candidate": {"run_ids": []}},
+                },
             },
+            "task_classes": {
+                "task-a": "synthetic-class", "task-d": "synthetic-class", "task-h": "synthetic-class",
+            },
+            "lower_risk_task_ids": [],
         },
         "token_accounting": {
             "schema_version": "offline-token-usage/v1",

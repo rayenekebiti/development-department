@@ -32,6 +32,7 @@ SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 REASON = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 DECIMAL = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 HEX_40 = re.compile(r"^[0-9a-f]{40}$")
+HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 MISSING_DATA_CODES = {
     "usage", "timing", "retries", "human_interventions", "agent_telemetry",
     "acceptance", "ci", "repository", "base_commit", "final_commit", "model",
@@ -166,7 +167,10 @@ def _id_list(value, unique=True):
     return result
 
 
-RUN_REQUIRED = ("schema", "run_id", "task_id", "task_class", "config_version", "arm", "split")
+RUN_REQUIRED = (
+    "schema", "run_id", "task_id", "task_class", "config_version", "configuration_sha256",
+    "arm", "split",
+)
 RUN_OPTIONAL = (
     "outcome", "repository", "base_commit", "final_commit", "agents", "agent_events", "model", "effort",
     "usage_ids", "started_at", "finished_at", "duration_ms", "delegations", "retries",
@@ -241,9 +245,12 @@ def validate_run_record(value):
         "task_id": _identifier(value["task_id"]),
         "task_class": _identifier(value["task_class"]),
         "config_version": _identifier(value["config_version"]),
+        "configuration_sha256": value["configuration_sha256"],
         "arm": _identifier(value["arm"]),
         "split": value["split"],
     }
+    if not isinstance(result["configuration_sha256"], str) or not HEX_64.fullmatch(result["configuration_sha256"]):
+        _error("INVALID_SHA256")
     outcome = value.get("outcome", missing())
     if _is_missing(outcome):
         result["outcome"] = _missing(outcome)

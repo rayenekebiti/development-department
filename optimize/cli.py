@@ -6,7 +6,12 @@ from pathlib import Path
 import sys
 
 from optimize.candidates import build_candidate
-from optimize.experiments import compare_experiment, stage_manifest, write_staged_artifacts
+from optimize.experiments import (
+    compare_experiment,
+    stage_manifest,
+    validate_candidate_support,
+    write_staged_artifacts,
+)
 from optimize.manifests import consume_holdout, freeze_manifest
 from optimize.schemas import (
     CAMPAIGN_BUDGET_DIMENSIONS,
@@ -82,6 +87,8 @@ def main(argv=None):
             candidate_context = copy.deepcopy(manifest)
             candidate_context.pop("schema", None)
             manifest["candidate"] = build_candidate(_read_object(args.hypothesis), candidate_context)
+        # Support is validated before freezing or consuming the global holdout.
+        validate_candidate_support(manifest, runs, usage)
         run_id = manifest.get("experiment_id")
         frozen, destination = stage_manifest(manifest, run_id)
 

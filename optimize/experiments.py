@@ -1,5 +1,6 @@
 """Controlled offline comparison and uninstalled, human-review-only artifacts."""
 import copy
+from collections import Counter
 from decimal import Decimal, ROUND_CEILING, localcontext
 import hashlib
 import json
@@ -7,7 +8,13 @@ import os
 from pathlib import Path
 
 from optimize.aggregation import aggregate_arm, check_run_budget
-from optimize.manifests import _hash, _validate_manifest, consume_holdout, freeze_manifest
+from optimize.manifests import (
+    _validate_manifest,
+    consume_holdout,
+    evaluated_configuration,
+    freeze_manifest,
+    validate_controlled_compare,
+)
 from optimize.schemas import (
     BUDGET_DIMENSIONS,
     CAMPAIGN_BUDGET_DIMENSIONS,
@@ -46,6 +53,16 @@ LIMITATIONS = (
     "Verification references are not actual verification JSON; CI and acceptance remain distinct.",
     "The canonical token boundary is not provider compatibility.",
 )
+WARNINGS = [
+    "NO_QUALITY_EQUIVALENCE_CLAIM",
+    "NO_STATISTICAL_CONFIDENCE_FROM_SMALL_SAMPLES",
+    "HOLDOUT_IS_GLOBALLY_SINGLE_USE_AND_CANDIDATE_HASH_BOUND",
+]
+HOLDOUT_POLICY = {
+    "consumption": "REQUIRED_BEFORE_HOLDOUT_OPEN",
+    "reuse": "GLOBALLY_FORBIDDEN",
+    "ledger": "SHARED_DATASET_SPLIT_HOLDOUT_BOUND",
+}
 
 
 def _decimal_text(value):
@@ -107,11 +124,7 @@ def _new_report(manifest, candidate_hash):
         "promotion": "HUMAN_REVIEW_REQUIRED",
         "real_campaign_execution": "NOT_IMPLEMENTED",
         "errors": [],
-        "warnings": [
-            "NO_QUALITY_EQUIVALENCE_CLAIM",
-            "NO_STATISTICAL_CONFIDENCE_FROM_SMALL_SAMPLES",
-            "HOLDOUT_IS_SINGLE_USE_AND_CANDIDATE_HASH_BOUND",
-        ],
+        "warnings": copy.deepcopy(WARNINGS),
         "gates": {name: {"status": "UNKNOWN", "reasons": []} for name in GATES},
         "arms": {},
         "sample_size": {},
@@ -122,13 +135,13 @@ def _new_report(manifest, candidate_hash):
             "completeness_margin": thresholds["completeness_threshold"],
             "reliability_margin": thresholds["reliability_threshold"],
             "critical_workflows": "ZERO_REGRESSION",
-            "lower_risk_task_prefix": "lower-risk",
+            "lower_risk_task_ids": copy.deepcopy(manifest["dataset"]["lower_risk_task_ids"]),
             "prominent_warning": any(thresholds[key] != "1" and thresholds[key] != "1.0" and Decimal(thresholds[key]) != 1 for key in (
                 "quality_threshold", "completeness_threshold", "reliability_threshold",
             )),
         },
         "statistical_confidence": "NOT_CLAIMED",
-        "holdout": {"consumption": "REQUIRED_BEFORE_HOLDOUT_OPEN", "reuse": "FORBIDDEN"},
+        "holdout": copy.deepcopy(HOLDOUT_POLICY),
         "limitations": list(LIMITATIONS),
     }
 
@@ -168,7 +181,23 @@ def _validate_records(manifest, runs, usage):
     for record in usage:
         if record["pricing"] != expected_pricing:
             raise SchemaError("INCOMPATIBLE_PRICING")
-    splits = manifest["dataset"]["splits"]
+
+    configurations = {
+        arm: evaluated_configuration(manifest, arm) for arm in ("baseline", "candidate")
+    }
+    validate_controlled_compare(
+        configurations["baseline"], configurations["candidate"],
+        manifest["candidate"]["intervention"],
+    )
+    expected_hashes = {
+        arm: hashlib.sha256(canonical_json(configuration)).hexdigest()
+        for arm, configuration in configurations.items()
+    }
+    if any(manifest[arm + "_configuration_sha256"] != digest for arm, digest in expected_hashes.items()):
+        raise SchemaError("FROZEN_CONFIGURATION_HASH_MISMATCH")
+
+    dataset = manifest["dataset"]
+    splits = dataset["splits"]
     for run in runs:
         if run["config_version"] != manifest["config_version"]:
             raise SchemaError("UNCONTROLLED_CONFIG_VERSION")
@@ -181,27 +210,37 @@ def _validate_records(manifest, runs, usage):
             raise SchemaError("UNDECLARED_SPLIT_RECORD")
         if run["arm"] not in ("control", "baseline", "candidate"):
             raise SchemaError("UNCONTROLLED_ARM")
+        arm = "candidate" if run["arm"] == "candidate" else "baseline"
+        if run["configuration_sha256"] != expected_hashes[arm]:
+            raise SchemaError("UNCONTROLLED_CONFIGURATION_HASH")
+        if run["task_class"] != dataset["task_classes"][run["task_id"]]:
+            raise SchemaError("UNCONTROLLED_TASK_CLASS")
+        lead = configurations[arm]["agents"]["team-lead"]
+        if any(
+            not _is_missing(run[key]) and run[key] != lead[expected]
+            for key, expected in (("model", "model_id"), ("effort", "effort"))
+        ) or any(agent["role"] not in configurations[arm]["agents"] for agent in run["agents"]):
+            raise SchemaError("UNCONTROLLED_RUN_IDENTITY")
+
     for split in ("development", "holdout"):
         selected = [run for run in runs if run["split"] == split]
         arms = {
             name: [run for run in selected if (run["arm"] == name or (name == "baseline" and run["arm"] == "control"))]
             for name in ("baseline", "candidate")
         }
-        if not arms["baseline"] or not arms["candidate"]:
-            raise SchemaError("MATCHED_ARMS_REQUIRED")
-        baseline_tasks = {run["task_id"] for run in arms["baseline"]}
-        candidate_tasks = {run["task_id"] for run in arms["candidate"]}
-        if baseline_tasks != candidate_tasks or baseline_tasks != set(splits[split]["task_ids"]):
+        for arm, arm_runs in arms.items():
+            expected = set(splits[split]["arms"][arm]["run_ids"])
+            if {run["run_id"] for run in arm_runs} != expected:
+                raise SchemaError("DECLARED_RUN_SET_MISMATCH")
+        baseline_tasks = Counter(run["task_id"] for run in arms["baseline"])
+        candidate_tasks = Counter(run["task_id"] for run in arms["candidate"])
+        if set(baseline_tasks) != set(splits[split]["task_ids"]):
             raise SchemaError("UNCONTROLLED_TASK_SET")
+        if baseline_tasks != candidate_tasks:
+            raise SchemaError("REPEAT_MULTIPLICITY_MISMATCH")
         for field in ("base_commit", "repository"):
-            if {canonical_json(run[field]) for run in selected}.__len__() != 1:
+            if len({canonical_json(run[field]) for run in selected}) != 1:
                 raise SchemaError("UNCONTROLLED_RUN_CONFIGURATION")
-        classes = {
-            task: {run["task_class"] for run in selected if run["task_id"] == task}
-            for task in baseline_tasks
-        }
-        if any(len(values) != 1 for values in classes.values()):
-            raise SchemaError("UNCONTROLLED_TASK_CLASS")
 
 
 def _selected(runs, usage, split, arm):
@@ -365,6 +404,98 @@ def _campaign_budget(runs, usage, limits):
     return result
 
 
+def _support_metric(name, runs, aggregate):
+    if name == "total_tokens":
+        value = aggregate["total_tokens"]
+    elif name in ("cost", "wall_time_ms"):
+        value = aggregate["total_cost" if name == "cost" else "wall_time_ms_total"]
+    elif name in ("accepted_count", "failure_count"):
+        value = aggregate[name]
+    elif name in ("retry_count", "human_interventions"):
+        value = aggregate["retry_totals" if name == "retry_count" else "intervention_totals"][
+            "total_retries" if name == "retry_count" else "total_human_interventions"
+        ]
+    elif name == "quality_score":
+        value = _rate(aggregate["accepted_count"], len(runs))
+    elif name == "completeness":
+        tasks = {run["task_id"] for run in runs}
+        accepted = {run["task_id"] for run in runs if run["outcome"] == "accepted"}
+        value = _rate(len(accepted), len(tasks))
+    elif name == "ci_pass_rate":
+        if any(_is_missing(run["ci"]) or run["ci"]["outcome"] == "UNKNOWN" for run in runs):
+            value = None
+        else:
+            value = _rate(sum(run["ci"]["outcome"] == "PASS" for run in runs), len(runs))
+    else:
+        # Verification references do not contain pass/fail evidence, and the
+        # canonical record has no scalar reliability outcome.
+        value = None
+    if value is None:
+        return None
+    return _decimal_text(value) if isinstance(value, Decimal) else str(value)
+
+
+def validate_candidate_support(manifest, runs, usage):
+    """Require supplied, non-holdout records to prove every support claim."""
+    canonical_runs = [validate_run_record(run) for run in runs]
+    canonical_usage = [validate_token_usage(record) for record in usage]
+    run_ids = [run["run_id"] for run in canonical_runs]
+    usage_ids = [record["usage_id"] for record in canonical_usage]
+    if len(run_ids) != len(set(run_ids)):
+        raise SchemaError("DUPLICATE_RUN_ID")
+    if len(usage_ids) != len(set(usage_ids)):
+        raise SchemaError("DUPLICATE_USAGE_ID")
+    if any(record["run_id"] not in set(run_ids) for record in canonical_usage):
+        raise SchemaError("CROSS_RUN_USAGE_REFERENCE")
+
+    candidate = manifest.get("candidate", {})
+    if not all(candidate.get(key) for key in ("analysis_run_ids", "evidence_refs", "evidence_metrics")):
+        raise SchemaError("INSUFFICIENT_GENUINE_CANDIDATE_SUPPORT")
+    by_id = {run["run_id"]: run for run in canonical_runs}
+    support_ids = candidate["analysis_run_ids"]
+    if any(run_id not in by_id for run_id in support_ids):
+        raise SchemaError("CANDIDATE_SUPPORT_RECORD_MISSING")
+    support_runs = [by_id[run_id] for run_id in support_ids]
+    if any(run["split"] not in ("analysis", "development") for run in support_runs):
+        raise SchemaError("CANDIDATE_SUPPORT_NOT_ANALYSIS_OR_DEVELOPMENT")
+    support_id_set = set(support_ids)
+    support_usage = [record for record in canonical_usage if record["run_id"] in support_id_set]
+    aggregate = aggregate_arm(support_runs, support_usage)
+    if not support_usage or not aggregate["usage_complete"]:
+        raise SchemaError("INSUFFICIENT_GENUINE_CANDIDATE_SUPPORT")
+
+    evidence_ids = set()
+    for run in support_runs:
+        evidence_ids.update(run["verification_ids"])
+        evidence_ids.update(run["finalization_ids"])
+        if not _is_missing(run["acceptance"]):
+            evidence_ids.update(run["acceptance"]["evidence_ids"])
+        for event in run["agent_events"]:
+            evidence_ids.add(event["event_id"])
+            for key in ("delegation_id", "retry_id"):
+                if not _is_missing(event[key]):
+                    evidence_ids.add(event[key])
+    if not set(candidate["evidence_refs"]) <= evidence_ids:
+        raise SchemaError("CANDIDATE_EVIDENCE_REFERENCE_MISSING")
+    for metric in candidate["evidence_metrics"]:
+        actual = _support_metric(metric["metric"], support_runs, aggregate)
+        if actual is None:
+            raise SchemaError("CANDIDATE_EVIDENCE_METRIC_NOT_RECOMPUTABLE")
+        if Decimal(actual) != Decimal(metric["value"]):
+            raise SchemaError("CANDIDATE_EVIDENCE_METRIC_MISMATCH")
+    magnitude = candidate["measured_magnitude"]
+    if magnitude["label"] != "UNKNOWN":
+        metric_name = {"tokens": "total_tokens", "milliseconds": "wall_time_ms"}.get(
+            magnitude["unit"], magnitude["unit"],
+        )
+        actual = _support_metric(metric_name, support_runs, aggregate)
+        if actual is None:
+            raise SchemaError("CANDIDATE_MEASURED_MAGNITUDE_NOT_RECOMPUTABLE")
+        if Decimal(actual) != Decimal(magnitude["value"]):
+            raise SchemaError("CANDIDATE_MEASURED_MAGNITUDE_MISMATCH")
+    return {"status": "VALID", "analysis_run_ids": sorted(support_id_set)}
+
+
 def compare_experiment(manifest, runs, usage):
     """Compare every supplied matched run; never select successful or cheap runs."""
     candidate_hash = _validate_frozen(manifest)
@@ -382,10 +513,12 @@ def compare_experiment(manifest, runs, usage):
             report["errors"].append("INSUFFICIENT_GENUINE_CANDIDATE_SUPPORT")
             report["gates"]["sample_adequacy"]["reasons"].append("INSUFFICIENT_GENUINE_CANDIDATE_SUPPORT")
             return _finish(report)
+        validate_candidate_support(manifest, canonical_runs, canonical_usage)
     except SchemaError as error:
         return _invalid(manifest, candidate_hash, str(error))
 
     evaluation_runs = {"development": {}, "holdout": {}}
+    lower_risk_tasks = set(manifest["dataset"]["lower_risk_task_ids"])
     all_critical = []
     for split in ("development", "holdout"):
         report["arms"][split] = {}
@@ -396,7 +529,7 @@ def compare_experiment(manifest, runs, usage):
             evaluation_runs[split][arm] = selected_runs
             report["arms"][split][arm] = aggregate_arm(selected_runs, selected_usage)
             report["sample_size"][split][arm] = _sample(selected_runs, thresholds)
-            all_critical.extend(not run["task_class"].startswith("lower-risk") for run in selected_runs)
+            all_critical.extend(run["task_id"] not in lower_risk_tasks for run in selected_runs)
         baseline = report["arms"][split]["baseline"]
         candidate = report["arms"][split]["candidate"]
         baseline_ratio = baseline["tokens_per_accepted"]
@@ -566,6 +699,8 @@ def _check_root(root):
 
 def _new_run_directory(run_id):
     run_id = _identifier(run_id)
+    if run_id == "holdout-ledgers":
+        raise SchemaError("RESERVED_RUN_ID")
     root = _check_root(RUNS_ROOT)
     destination = root / run_id
     if destination.parent != root or os.path.lexists(destination):
@@ -593,16 +728,24 @@ def _exclusive_write(path, content):
         raise SchemaError("EXCLUSIVE_WRITE_FAILED") from None
 
 
+def _consume_global_holdout(manifest, destination):
+    ledger_root = _check_root(RUNS_ROOT / "holdout-ledgers")
+    ledger = ledger_root / (manifest["dataset"]["holdout_bound_key"] + ".json")
+    entry = consume_holdout(
+        ledger, manifest["experiment_id"], manifest["candidate"]["sha256"],
+        manifest["manifest_sha256"],
+    )
+    copied = {"schema": "holdout-ledger/v1", "consumptions": [entry]}
+    _exclusive_write(destination / "holdout-ledger.json", canonical_json(copied))
+
+
 def stage_manifest(manifest, run_id):
     """Freeze candidate and manifest and consume holdout before any holdout open."""
     destination = _new_run_directory(run_id)
     frozen = freeze_manifest(manifest, destination / "manifest.json")
     if frozen["experiment_id"] != run_id:
         raise SchemaError("EXPERIMENT_ID_MISMATCH")
-    consume_holdout(
-        destination / "holdout-ledger.json", run_id,
-        frozen["candidate"]["sha256"], frozen["manifest_sha256"],
-    )
+    _consume_global_holdout(frozen, destination)
     return frozen, destination
 
 
@@ -610,10 +753,7 @@ def _stage_frozen(manifest, run_id):
     _validate_frozen(manifest)
     destination = _new_run_directory(run_id)
     _exclusive_write(destination / "manifest.json", canonical_json(manifest))
-    consume_holdout(
-        destination / "holdout-ledger.json", run_id,
-        manifest["candidate"]["sha256"], manifest["manifest_sha256"],
-    )
+    _consume_global_holdout(manifest, destination)
     return destination
 
 
@@ -774,9 +914,9 @@ def _validate_report_schema(report):
     _closed(report, REPORT_FIELDS)
     _closed(report["non_inferiority"], (
         "quality_margin", "completeness_margin", "reliability_margin", "critical_workflows",
-        "lower_risk_task_prefix", "prominent_warning",
+        "lower_risk_task_ids", "prominent_warning",
     ))
-    _closed(report["holdout"], ("consumption", "reuse"))
+    _closed(report["holdout"], ("consumption", "reuse", "ledger"))
     _validate_evaluation_schema(
         report["arms"], report["sample_size"], report["gates"],
         report["efficiency"], report["budgets"],
@@ -797,6 +937,22 @@ def _validate_report(report, run_id):
     candidate_hash = _validate_frozen(report["manifest"])
     if report["manifest"]["experiment_id"] != run_id or report.get("manifest_sha256") != report["manifest"]["manifest_sha256"]:
         raise SchemaError("EXPERIMENT_ID_MISMATCH")
+    expected_boundaries = _new_report(report["manifest"], candidate_hash)
+    execution = report["manifest"]["execution"]
+    if (
+        report["installed"] is not False
+        or report["promotion"] != "HUMAN_REVIEW_REQUIRED"
+        or report["real_campaign_execution"] != "NOT_IMPLEMENTED"
+        or execution["sandbox"] != "offline-only"
+        or execution["network"] is not False
+        or report["holdout"] != HOLDOUT_POLICY
+        or report["warnings"] != WARNINGS
+        or report["limitations"] != list(LIMITATIONS)
+        or report["non_inferiority"] != expected_boundaries["non_inferiority"]
+        or report["statistical_confidence"] != "NOT_CLAIMED"
+        or report["classification"] not in ("EFFICIENCY_CANDIDATE", "QUALITY_CANDIDATE_NOT_EFFICIENCY")
+    ):
+        raise SchemaError("INVALID_ARTIFACT_BOUNDARY")
     expected_candidate = _candidate(report["manifest"], candidate_hash)
     expected_status = "UNVALIDATED" if report["verdict"] in ("INVALID_EXPERIMENT", "INCONCLUSIVE") else "OFFLINE_EVALUATED"
     expected_candidate["status"] = expected_status

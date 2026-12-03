@@ -23,6 +23,7 @@ def synthetic_run(run_id="run-a", outcome="accepted"):
         "task_id": "synthetic-task-a",
         "task_class": "synthetic-class",
         "config_version": "synthetic-config-v1",
+        "configuration_sha256": "0" * 64,
         "arm": "control",
         "split": "analysis",
         "repository": MISSING,
