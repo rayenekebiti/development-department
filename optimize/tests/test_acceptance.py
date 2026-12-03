@@ -449,9 +449,15 @@ class ComparisonAcceptanceTests(SyntheticExperiment):
         self.assertEqual(report["verdict"], "REJECTED_INSUFFICIENT_EFFICIENCY_GAIN")
 
     def test_one_missing_repeat_is_inconclusive_even_when_tasks_remain_matched(self):
-        run_id = "holdout-candidate-task-1-2"
-        self.runs = [run for run in self.runs if run["run_id"] != run_id]
-        self.usage = [record for record in self.usage if record["run_id"] != run_id]
+        removed = {"holdout-candidate-task-1-2", "holdout-control-task-1-2"}
+        self.runs = [run for run in self.runs if run["run_id"] not in removed]
+        self.usage = [record for record in self.usage if record["run_id"] not in removed]
+        holdout = self.manifest["dataset"]["splits"]["holdout"]
+        holdout["run_ids"] = [run_id for run_id in holdout["run_ids"] if run_id not in removed]
+        for arm in ("baseline", "candidate"):
+            declared = holdout["arms"][arm]["run_ids"]
+            holdout["arms"][arm]["run_ids"] = [run_id for run_id in declared if run_id not in removed]
+        self.freeze()
         report = self.compare()
         self.assertEqual(report["verdict"], "INCONCLUSIVE")
         sample = report["sample_size"]["holdout"]["candidate"]

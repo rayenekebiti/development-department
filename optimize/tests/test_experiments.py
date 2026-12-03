@@ -40,7 +40,10 @@ class SyntheticExperiment(unittest.TestCase):
             "condition-a": {"enabled": True, "protected": False, "category": "general"}
         }
         self.manifest["dataset"]["splits"] = {
-            "analysis": {"run_ids": ["run-a"], "task_ids": ["task-a"]},
+            "analysis": {
+                "run_ids": ["run-a"], "task_ids": ["task-a"],
+                "arms": {"baseline": {"run_ids": ["run-a"]}, "candidate": {"run_ids": []}},
+            },
             "development": {
                 "run_ids": [
                     "%s-%s-task-%d-%d" % ("development", arm, task, repeat)
@@ -48,6 +51,16 @@ class SyntheticExperiment(unittest.TestCase):
                     for task in (1, 2) for repeat in (1, 2)
                 ],
                 "task_ids": ["development-task-1", "development-task-2"],
+                "arms": {
+                    "baseline": {"run_ids": [
+                        "development-control-task-%d-%d" % (task, repeat)
+                        for task in (1, 2) for repeat in (1, 2)
+                    ]},
+                    "candidate": {"run_ids": [
+                        "development-candidate-task-%d-%d" % (task, repeat)
+                        for task in (1, 2) for repeat in (1, 2)
+                    ]},
+                },
             },
             "holdout": {
                 "run_ids": [
@@ -56,8 +69,24 @@ class SyntheticExperiment(unittest.TestCase):
                     for task in (1, 2) for repeat in (1, 2)
                 ],
                 "task_ids": ["holdout-task-1", "holdout-task-2"],
+                "arms": {
+                    "baseline": {"run_ids": [
+                        "holdout-control-task-%d-%d" % (task, repeat)
+                        for task in (1, 2) for repeat in (1, 2)
+                    ]},
+                    "candidate": {"run_ids": [
+                        "holdout-candidate-task-%d-%d" % (task, repeat)
+                        for task in (1, 2) for repeat in (1, 2)
+                    ]},
+                },
             },
         }
+        self.manifest["dataset"]["task_classes"] = {
+            task: "synthetic-class"
+            for split in self.manifest["dataset"]["splits"].values()
+            for task in split["task_ids"]
+        }
+        self.manifest["dataset"]["lower_risk_task_ids"] = []
         self.manifest["thresholds"].update(
             min_tasks=2, min_repeats=2, min_accepted_observations=2,
         )
@@ -76,6 +105,7 @@ class SyntheticExperiment(unittest.TestCase):
         self.usage = []
         analysis = synthetic_run("run-a")
         analysis["task_id"] = "task-a"
+        analysis["verification_ids"].append("synthetic-evidence-ref")
         self.runs.append(analysis)
         self.usage.append(synthetic_usage("run-a"))
         for split in ("development", "holdout"):
@@ -87,6 +117,8 @@ class SyntheticExperiment(unittest.TestCase):
         self.usage.extend(self.arm_usage("holdout", "candidate"))
         for run in self.runs:
             run["base_commit"] = self.manifest["base_commit"]
+            run["model"] = self.manifest["agents"]["team-lead"]["model_id"]
+            run["effort"] = self.manifest["agents"]["team-lead"]["effort"]
         self.freeze()
 
     def tearDown(self):
@@ -135,6 +167,9 @@ class SyntheticExperiment(unittest.TestCase):
         if self.manifest_path.exists():
             self.manifest_path.unlink()
         self.frozen = freeze_manifest(self.manifest, self.manifest_path)
+        for run in self.runs:
+            arm = "candidate" if run["arm"] == "candidate" else "baseline"
+            run["configuration_sha256"] = self.frozen[arm + "_configuration_sha256"]
         return self.frozen
 
     def compare(self):
@@ -252,6 +287,8 @@ class ComparisonTests(SyntheticExperiment):
         self.manifest["thresholds"].update(
             quality_threshold="0.50", completeness_threshold="0.50", reliability_threshold="0.50",
         )
+        for task in self.manifest["dataset"]["task_classes"]:
+            self.manifest["dataset"]["task_classes"][task] = "critical-synthetic"
         for run in self.runs:
             run["task_class"] = "critical-synthetic"
         self.freeze()
@@ -265,6 +302,9 @@ class ComparisonTests(SyntheticExperiment):
         self.manifest["thresholds"].update(
             quality_threshold="0.50", completeness_threshold="0.50", reliability_threshold="0.50",
         )
+        for task in self.manifest["dataset"]["task_classes"]:
+            self.manifest["dataset"]["task_classes"][task] = "lower-risk-synthetic"
+        self.manifest["dataset"]["lower_risk_task_ids"] = sorted(self.manifest["dataset"]["task_classes"])
         for run in self.runs:
             run["task_class"] = "lower-risk-synthetic"
         self.freeze()

@@ -14,13 +14,31 @@ The comparator accepts only these closed, versioned JSON shapes:
 
 | Input | Schema | Purpose |
 |---|---|---|
-| Run | `offline-run/v1` | Task, arm, split, outcome, acceptance, verification/CI references, timing, retries, interventions, and later defects |
+| Run | `offline-run/v1` | Task, arm, split, required `configuration_sha256`, outcome, acceptance, verification/CI references, timing, retries, interventions, and later defects |
 | Usage | `offline-token-usage/v1` | Four token categories and exact decimal-string prices |
-| Manifest | `offline-efficiency-manifest/v1` | Frozen controls, splits, thresholds, candidate, execution settings, and budgets |
+| Manifest | `offline-efficiency-manifest/v1` | Frozen controls, per-arm split declarations, task classes, thresholds, candidate, execution settings, and budgets |
 | Hypothesis | input to `build_candidate()` | Analysis/development evidence supporting one atomic intervention |
 | Report | `offline-experiment-report/v1` | Hash-bound gates, measurements, limitations, and one of six verdicts |
 
 Malformed JSON, duplicate keys or IDs, unknown fields, wrong types, unsupported versions, cross-run usage references, incompatible prices, and uncontrolled task/config differences are rejected. Do not put raw prompts, source, commands, working directories, repository identity, URLs, output tails, secrets, or unsanitized traces in these files.
+
+Freezing derives `baseline_configuration_sha256` and `candidate_configuration_sha256` from the complete evaluated role, routing, skill, tool, verification, execution, dataset, and candidate configuration. Every run's required `configuration_sha256` must equal its own arm's derived hash; `config_version` alone is not a control. Supplied model, effort, and agent-role identities must also match that arm, and only the declared candidate delta may differ. The essential declaration shape is:
+
+```text
+run.configuration_sha256 = frozen.baseline_configuration_sha256  # control/baseline arm
+run.configuration_sha256 = frozen.candidate_configuration_sha256 # candidate arm
+manifest.dataset.splits.development.arms = {
+  "baseline": {"run_ids": ["synthetic-dev-control"]},
+  "candidate": {"run_ids": ["synthetic-dev-candidate"]}
+}
+manifest.dataset.task_classes = {
+  "synthetic-dev-task": "lower-risk-synthetic",
+  "synthetic-holdout-task": "critical-synthetic"
+}
+manifest.dataset.lower_risk_task_ids = ["synthetic-dev-task"]
+```
+
+Each split's `arms.baseline.run_ids` and `arms.candidate.run_ids` must disjointly partition its declared `run_ids`. Development and holdout must supply exactly those IDs for each arm, including every repeat, with matching per-task repeat multiplicities. Removing a failed, expensive, or inconvenient declared run invalidates the experiment rather than making it eligible. `task_classes` must cover every declared task and every run must use its frozen class.
 
 Token accounting preserves `fresh_input_tokens`, `output_tokens`, `cache_read_tokens`, and `cache_write_tokens`. Cache reads use `cache_read_per_million`, not zero or the fresh-input price. Decimal-string arithmetic avoids binary-float cost rounding. Every failed, abandoned, timed-out, retried, and intervention-heavy run remains in the numerator. Efficiency is:
 
@@ -34,9 +52,11 @@ Successful or cheap runs are never selected. Missing usage, acceptance, timing, 
 
 ## Splits and holdout staging
 
-Analysis, development, and holdout task/run IDs are disjoint and declared in the manifest. Candidate support may reference analysis and development only. The CLI validates analysis/development inputs, builds at most one candidate, freezes the complete manifest and candidate hashes, and consumes the core write-once holdout ledger **before opening any holdout file**.
+Analysis, development, and holdout task/run IDs are disjoint and declared in the manifest. Candidate support may reference analysis and development only, and those IDs must resolve to supplied canonical records with complete supplied usage. Every `evidence_refs` ID must occur in sanitized acceptance, event, verification, or finalization evidence on those records. Claimed evidence metrics and measured magnitude are recomputed from the supplied records; missing support, forged references, non-recomputable metrics, and mismatches cannot become eligible. Holdout records never support a hypothesis.
 
-The ledger binds the experiment ID, manifest hash, and candidate hash. It cannot be consumed twice, by another experiment, or after changing the candidate. Development and holdout must contain equivalent baseline/candidate task sets. Repeated tasks, frozen minimum repeats, and accepted observations are required. Reports include sample sizes, medians/ranges, all-run wall time, interventions, retries, failures, abandonment, and missing counts. Small samples support no statistical-confidence claim. A development/holdout efficiency contradiction is `INCONCLUSIVE`; holdout cannot be reused to tune away that contradiction.
+The CLI performs this support validation and candidate/manifest validation before consuming holdout. It then freezes the complete manifest and candidate hashes and consumes the shared write-once ledger **before opening any holdout file**. Failed pre-freeze validation neither consumes the ledger nor opens holdout inputs.
+
+The global ledger is `optimize/runs/holdout-ledgers/<dataset-split-bound-key>.json`. Its key hashes the frozen dataset SHA256, split SHA256, exact holdout arm/run/task declaration, and holdout task classifications. The entry binds the experiment ID, manifest hash, and candidate hash. The same holdout cannot be consumed twice, by another experiment, or after changing the candidate; a bound entry is copied into the experiment artifacts. Development and holdout must contain equivalent baseline/candidate task sets. Repeated tasks, frozen minimum repeats, and accepted observations are required. Reports include sample sizes, medians/ranges, all-run wall time, interventions, retries, failures, abandonment, and missing counts. Small samples support no statistical-confidence claim. A development/holdout efficiency contradiction is `INCONCLUSIVE`; holdout cannot be reused to tune away that contradiction.
 
 ## The 11 restricted interventions
 
@@ -71,7 +91,7 @@ Thresholds are declared before comparison and frozen with the manifest. All gate
 | `efficiency` | All-run tokens per accepted result meet the frozen meaningful reduction in development and holdout |
 | `sample_adequacy` | Frozen minimum tasks/repeats/accepted observations plus required measurements |
 
-**Critical workflows have zero quality, completeness, or reliability regression allowance.** The comparator treats every task class as critical unless its identifier explicitly begins `lower-risk`. Only those explicitly lower-risk tasks may use frozen `quality_threshold`, `completeness_threshold`, or `reliability_threshold` values below `1`; the active margins and a prominent warning are included in the report. This naming convention is not evidence that a real workflow is low risk.
+**Critical workflows have zero quality, completeness, or reliability regression allowance.** Only task IDs explicitly frozen in `dataset.lower_risk_task_ids` may use frozen `quality_threshold`, `completeness_threshold`, or `reliability_threshold` values below `1`; every other task is critical. A class string beginning `lower-risk` has no authority by itself, and a class that disagrees with `dataset.task_classes[task_id]` invalidates the run. The active margins, frozen lower-risk IDs, and a prominent warning are included in the report. Predeclaration is not evidence that a real workflow is low risk.
 
 A quality improvement with a token increase is labeled `QUALITY_CANDIDATE_NOT_EFFICIENCY`, not an efficiency win. A token decrease cannot offset a quality regression. Non-regression is not **quality equivalence**.
 
@@ -148,7 +168,7 @@ Use repeated options for every repeated run and every usage record. The command 
 | Artifact | Meaning |
 |---|---|
 | `manifest.json` | Frozen baseline configuration and the one restricted candidate declaration, with hashes and thresholds |
-| `holdout-ledger.json` | Single consumption bound to experiment, manifest, and candidate hashes |
+| `holdout-ledger.json` | Copy of the global single consumption bound to dataset/split/holdout, experiment, manifest, and candidate hashes |
 | `evidence.json` | Sanitized hypothesis references, all-run aggregates, samples, gates, efficiency, and budgets |
 | `report.json` | Hash-bound verdict, candidate evaluation state, limitations, and human-review boundary |
 | `proposal.diff` | Declarative configuration delta only; not an executable patch |
@@ -156,7 +176,7 @@ Use repeated options for every repeated run and every usage record. The command 
 | `rollback.md` | Discard instructions and frozen-baseline restoration boundary |
 | `candidate/candidate.json` | The sole restricted candidate output, still uninstalled |
 
-No artifact writer touches protected agents, hooks, settings, installed configuration, or a default branch. Eligibility means only that a human may review the proposal. Promotion is a separate human action outside this tool.
+No artifact writer touches protected agents, hooks, settings, installed configuration, or a default branch. Even a correctly rehashed report must retain `installed: false` (the boolean, not a false-like value), `promotion: HUMAN_REVIEW_REQUIRED`, `real_campaign_execution: NOT_IMPLEMENTED`, offline-only/no-network execution, the global holdout policy, exact warnings and limitations, and one of the six verdicts. Forged execution, installation, promotion, warning, holdout, or limitation claims are rejected. Eligibility means only that a human may review the proposal. Promotion is a separate human action outside this tool.
 
 Rollback is to discard the uninstalled experiment directory. Restoration to the frozen baseline is allowed only after separate human review; no automatic restoration or candidate installation occurs.
 

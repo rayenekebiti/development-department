@@ -42,6 +42,7 @@ MANIFEST_OPTIONAL = (
     "routing_policies", "conditions", "handoff_policies", "context_sections", "retrieval_policies",
     "retry_policies", "cache_policies", "arm", "run_ids", "started_at", "finished_at", "created_at",
     "frozen_at", "source_sha256", "manifest_sha256",
+    "baseline_configuration_sha256", "candidate_configuration_sha256",
 )
 CANDIDATE_FIELDS = (
     "schema", "status", "validation_status", "observation", "analysis_run_ids", "evidence_refs",
@@ -181,8 +182,9 @@ def _validate_dataset(value):
     required = (
         "version", "sha256", "split_version", "split_sha256", "task_version", "task_sha256",
         "equivalence_version", "equivalence_sha256", "evaluator_sha256", "test_sha256", "splits",
+        "task_classes", "lower_risk_task_ids",
     )
-    _exact_keys(value, required)
+    _exact_keys(value, required, ("holdout_bound_key",))
     result = {
         "version": _identifier(value["version"]),
         "sha256": _hash(value["sha256"]),
@@ -197,9 +199,19 @@ def _validate_dataset(value):
     seen_runs = {}
     seen_tasks = {}
     for split in SPLITS:
-        _exact_keys(splits[split], ("run_ids", "task_ids"))
+        _exact_keys(splits[split], ("run_ids", "task_ids", "arms"))
         run_ids = _id_list(splits[split]["run_ids"])
         task_ids = _id_list(splits[split]["task_ids"])
+        arms = splits[split]["arms"]
+        _exact_keys(arms, ("baseline", "candidate"))
+        normalized_arms = {}
+        arm_run_ids = []
+        for arm in ("baseline", "candidate"):
+            _exact_keys(arms[arm], ("run_ids",))
+            normalized_arms[arm] = {"run_ids": sorted(_id_list(arms[arm]["run_ids"]))}
+            arm_run_ids.extend(normalized_arms[arm]["run_ids"])
+        if len(set(arm_run_ids)) != len(arm_run_ids) or set(arm_run_ids) != set(run_ids):
+            raise SchemaError("DECLARED_RUN_SET_MISMATCH")
         for run_id in run_ids:
             if run_id in seen_runs:
                 raise SchemaError("CROSS_SPLIT_RUN_ID")
@@ -208,7 +220,30 @@ def _validate_dataset(value):
             if task_id in seen_tasks:
                 raise SchemaError("CROSS_SPLIT_TASK_ID")
             seen_tasks[task_id] = split
-        result["splits"][split] = {"run_ids": sorted(run_ids), "task_ids": sorted(task_ids)}
+        result["splits"][split] = {
+            "run_ids": sorted(run_ids), "task_ids": sorted(task_ids), "arms": normalized_arms,
+        }
+    all_tasks = set(seen_tasks)
+    task_classes = value["task_classes"]
+    if not isinstance(task_classes, dict) or set(task_classes) != all_tasks:
+        raise SchemaError("TASK_CLASS_DECLARATION_MISMATCH")
+    result["task_classes"] = {
+        _identifier(task_id): _identifier(task_classes[task_id]) for task_id in sorted(all_tasks)
+    }
+    lower_risk = _id_list(value["lower_risk_task_ids"])
+    if not set(lower_risk) <= all_tasks:
+        raise SchemaError("UNDECLARED_LOWER_RISK_TASK")
+    result["lower_risk_task_ids"] = sorted(lower_risk)
+    holdout = result["splits"]["holdout"]
+    holdout_tasks = set(holdout["task_ids"])
+    identity = {
+        "dataset_sha256": result["sha256"],
+        "split_sha256": result["split_sha256"],
+        "holdout": holdout,
+        "task_classes": {task: result["task_classes"][task] for task in sorted(holdout_tasks)},
+        "lower_risk_task_ids": sorted(holdout_tasks & set(lower_risk)),
+    }
+    result["holdout_bound_key"] = hashlib.sha256(canonical_json(identity)).hexdigest()
     return result
 
 
@@ -235,6 +270,58 @@ def _validate_candidate(value, manifest):
         raise SchemaError("CANDIDATE_HASH_MISMATCH")
     result["sha256"] = digest
     return result
+
+
+CONFIGURATION_FIELDS = MANIFEST_FIELDS + (
+    "routing_policies", "conditions", "handoff_policies", "context_sections",
+    "retrieval_policies", "retry_policies", "cache_policies",
+)
+
+
+def _apply_intervention(configuration):
+    intervention = configuration["candidate"]["intervention"]
+    name = intervention["class"]
+    parameters = intervention["parameters"]
+    if name == "model_selection":
+        configuration["agents"][parameters["role"]]["model_id"] = parameters["model_id"]
+    elif name == "reasoning_effort":
+        configuration["agents"][parameters["role"]]["effort"] = parameters["effort"]
+    elif name == "skill_loading":
+        for skill in configuration["agents"][parameters["role"]]["skills"]:
+            if skill["skill_id"] == parameters["skill_id"]:
+                skill["enabled"] = False
+    elif name == "verbosity":
+        configuration["agents"][parameters["role"]]["verbosity"] = parameters["level"]
+    elif name == "routing_conditions":
+        configuration["routing"]["active_policy_id"] = parameters["routing_policy_id"]
+    elif name == "conditional_invocation":
+        configuration["conditions"][parameters["condition_id"]]["enabled"] = False
+    elif name == "delegation_handoff":
+        configuration["handoff_policies"][parameters["handoff_policy_id"]]["max_delegations"] = parameters["max_delegations"]
+    elif name == "context_inclusion":
+        configuration["context_sections"][parameters["context_section_id"]]["enabled"] = False
+    elif name == "retrieval_scope":
+        configuration["retrieval_policies"][parameters["retrieval_policy_id"]]["max_results"] = parameters["max_results"]
+    elif name == "retry_escalation":
+        policy = configuration["retry_policies"][parameters["retry_policy_id"]]
+        policy["max_retries"] = parameters["max_retries"]
+        policy["escalation_model_id"] = parameters["escalation_model_id"]
+    elif name == "stable_prompt_prefix_caching":
+        configuration["cache_policies"][parameters["cache_policy_id"]]["enabled"] = True
+
+
+def evaluated_configuration(manifest, arm):
+    if arm == "control":
+        arm = "baseline"
+    if arm not in ("baseline", "candidate"):
+        raise SchemaError("UNCONTROLLED_ARM")
+    configuration = {
+        key: copy.deepcopy(manifest[key]) for key in CONFIGURATION_FIELDS if key in manifest
+    }
+    configuration["arm"] = arm
+    if arm == "candidate":
+        _apply_intervention(configuration)
+    return configuration
 
 
 def _validate_manifest(value):
@@ -337,7 +424,12 @@ def _validate_manifest(value):
     for key in ("started_at", "finished_at", "created_at", "frozen_at"):
         if key in value:
             result[key] = _safe_string(value[key])
-    # Input-supplied aggregate hashes are never trusted; freeze recomputes them.
+    # Input-supplied aggregate and evaluated-configuration hashes are never trusted.
+    baseline = evaluated_configuration(result, "baseline")
+    candidate = evaluated_configuration(result, "candidate")
+    validate_controlled_compare(baseline, candidate, result["candidate"]["intervention"])
+    result["baseline_configuration_sha256"] = hashlib.sha256(canonical_json(baseline)).hexdigest()
+    result["candidate_configuration_sha256"] = hashlib.sha256(canonical_json(candidate)).hexdigest()
     return result
 
 
@@ -424,6 +516,9 @@ def validate_splits(records):
 
 
 def consume_holdout(ledger, experiment_id, candidate_hash, manifest_hash=None):
+    ledger = Path(ledger)
+    if os.path.lexists(ledger) and not ledger.is_symlink():
+        raise SchemaError("HOLDOUT_ALREADY_CONSUMED")
     path = _check_destination(ledger)
     experiment_id = _identifier(experiment_id)
     candidate_hash = _hash(candidate_hash)
@@ -495,12 +590,34 @@ def validate_controlled_compare(control, candidate, declared_intervention=None):
             derived = after == parameters.get("model_id")
         elif name == "reasoning_effort" and path == ("agents", parameters.get("role"), "effort"):
             derived = after == parameters.get("effort")
-        elif name == "skill_loading" and path[:3] == ("agents", parameters.get("role"), "skills"):
-            derived = True
+        elif name == "skill_loading" and path == ("agents", parameters.get("role"), "skills"):
+            expected = copy.deepcopy(control["agents"][parameters["role"]]["skills"])
+            for skill in expected:
+                if skill.get("skill_id") == parameters.get("skill_id"):
+                    skill["enabled"] = False
+            derived = after == expected
         elif name == "verbosity" and path == ("agents", parameters.get("role"), "verbosity"):
             derived = after == parameters.get("level")
         elif name == "routing_conditions" and path == ("routing", "active_policy_id"):
             derived = after == parameters.get("routing_policy_id")
+        elif name == "conditional_invocation" and path == ("conditions", parameters.get("condition_id"), "enabled"):
+            derived = after is False
+        elif name == "delegation_handoff" and path == ("handoff_policies", parameters.get("handoff_policy_id"), "max_delegations"):
+            derived = after == parameters.get("max_delegations")
+        elif name == "context_inclusion" and path == ("context_sections", parameters.get("context_section_id"), "enabled"):
+            derived = after is False
+        elif name == "retrieval_scope" and path == ("retrieval_policies", parameters.get("retrieval_policy_id"), "max_results"):
+            derived = after == parameters.get("max_results")
+        elif name == "retry_escalation" and path[:2] == ("retry_policies", parameters.get("retry_policy_id")):
+            derived = (
+                path == ("retry_policies", parameters.get("retry_policy_id"), "max_retries")
+                and after == parameters.get("max_retries")
+            ) or (
+                path == ("retry_policies", parameters.get("retry_policy_id"), "escalation_model_id")
+                and after == parameters.get("escalation_model_id")
+            )
+        elif name == "stable_prompt_prefix_caching" and path == ("cache_policies", parameters.get("cache_policy_id"), "enabled"):
+            derived = after is True
         if not derived:
             raise SchemaError("UNCONTROLLED_DIFFERENCE")
         allowed.append(".".join(path))
