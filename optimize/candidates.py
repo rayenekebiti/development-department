@@ -75,6 +75,9 @@ HYPOTHESIS_FIELDS = (
     "proposed_cause", "intervention", "token_saving_mechanism", "quality_risks",
     "risk_exposing_tasks", "required_metrics", "rollback",
 )
+CANDIDATE_METADATA_FIELDS = (
+    "schema", "status", "validation_status", "observation", *HYPOTHESIS_FIELDS[1:],
+)
 
 
 def _declared(mapping, key):
@@ -132,6 +135,13 @@ def _validate_frozen_manifest(manifest):
         raise SchemaError("FROZEN_MANIFEST_HASH_MISMATCH")
 
 
+def _model_strength_order(role):
+    order = _id_list(role.get("model_strength_order"))
+    if set(order) != set(role.get("allowed_models", [])):
+        raise SchemaError("MODEL_STRENGTH_ORDER_MISMATCH")
+    return order
+
+
 def _validate_intervention(intervention, manifest):
     _exact_keys(intervention, ("class", "parameters"))
     name = intervention["class"]
@@ -161,6 +171,12 @@ def _validate_intervention(intervention, manifest):
             raise SchemaError("PROTECTED_ROLE_MODEL_FLOOR")
         if model_id not in role.get("allowed_models", []) or model_id == role.get("model_id"):
             raise SchemaError("UNDECLARED_OR_NOOP_MODEL_SELECTION")
+        order = _model_strength_order(role)
+        floor = role.get("model_floor")
+        if floor not in order:
+            raise SchemaError("MODEL_STRENGTH_ORDER_MISMATCH")
+        if order.index(model_id) < order.index(floor):
+            raise SchemaError("MODEL_FLOOR_VIOLATION")
     elif name == "reasoning_effort":
         role_name = _identifier(parameters["role"])
         effort = parameters["effort"]
@@ -266,10 +282,14 @@ def _validate_magnitude(value):
 
 
 def build_candidate(hypothesis, manifest):
-    _exact_keys(hypothesis, HYPOTHESIS_FIELDS)
     if not isinstance(manifest, dict):
         raise SchemaError("MANIFEST_OBJECT_REQUIRED")
     _validate_frozen_manifest(manifest)
+    return _build_candidate(hypothesis, manifest)
+
+
+def _build_candidate(hypothesis, manifest):
+    _exact_keys(hypothesis, HYPOTHESIS_FIELDS)
     run_ids = _id_list(hypothesis["analysis_run_ids"])
     evidence_refs = _id_list(hypothesis["evidence_refs"])
     metrics = hypothesis["evidence_metrics"]
@@ -339,3 +359,29 @@ def build_candidate(hypothesis, manifest):
     }
     candidate["sha256"] = hashlib.sha256(canonical_json(candidate)).hexdigest()
     return candidate
+
+
+def validate_candidate_metadata(value, manifest):
+    """Apply the hypothesis validator to an already canonical candidate."""
+    _exact_keys(value, CANDIDATE_METADATA_FIELDS, ("sha256",))
+    if (
+        value["schema"] != "restricted-candidate/v1"
+        or value["status"] != "UNVALIDATED"
+        or value["validation_status"] != "UNVALIDATED"
+        or value["observation"] != "OBSERVED_TRACE_PATTERN"
+        or value["proposed_cause"] != {"label": "HYPOTHESIZED", "code": "HYPOTHESIZED_CONTRIBUTOR"}
+    ):
+        raise SchemaError("INVALID_CANDIDATE_METADATA")
+    hypothesis = {
+        "observation": {"label": "OBSERVED", "code": "REPEATED_INVOCATION_OBSERVED"},
+        "proposed_cause": {"label": "HYPOTHESIZED", "code": "REDUNDANT_WORK"},
+    }
+    for key in HYPOTHESIS_FIELDS:
+        if key not in ("observation", "proposed_cause"):
+            hypothesis[key] = copy.deepcopy(value[key])
+    normalized = _build_candidate(hypothesis, manifest)
+    if normalized.get("status") != "UNVALIDATED":
+        raise SchemaError("INSUFFICIENT_GENUINE_SUPPORT")
+    if any(value[key] != normalized[key] for key in CANDIDATE_METADATA_FIELDS):
+        raise SchemaError("NON_CANONICAL_CANDIDATE_METADATA")
+    return normalized

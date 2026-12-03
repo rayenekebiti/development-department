@@ -240,6 +240,7 @@ class CandidateAcceptanceTests(unittest.TestCase):
     def test_freezing_a_manifest_does_not_bypass_sensitive_role_floors(self):
         manifest = synthetic_manifest()
         manifest["agents"]["security-reviewer"]["allowed_models"].append("model-b")
+        manifest["agents"]["security-reviewer"]["model_strength_order"] = ["model-b", "model-a"]
         manifest["candidate"] = {
             "validation_status": "UNVALIDATED",
             "intervention": {

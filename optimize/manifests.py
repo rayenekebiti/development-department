@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 
-from optimize.candidates import INTERVENTION_CLASSES, PARAMETER_KEYS, _validate_intervention
+from optimize.candidates import _validate_intervention, validate_candidate_metadata
 from optimize.schemas import (
     BUDGET_DIMENSIONS,
     CAMPAIGN_BUDGET_DIMENSIONS,
@@ -90,8 +90,8 @@ def _validate_tool(value):
 def _validate_role(value):
     required = (
         "model_id", "effort", "max_turns", "min_turns", "skills", "tools", "required_skills",
-        "required_tools", "allowed_models", "allowed_efforts", "model_floor", "effort_floor",
-        "verbosity_floor", "agent_sha256", "settings_sha256",
+        "required_tools", "allowed_models", "allowed_efforts", "model_floor", "model_strength_order",
+        "effort_floor", "verbosity_floor", "agent_sha256", "settings_sha256",
     )
     _exact_keys(value, required, ("protected", "verbosity"))
     result = {
@@ -104,6 +104,7 @@ def _validate_role(value):
         "allowed_models": _id_list(value["allowed_models"]),
         "allowed_efforts": _id_list(value["allowed_efforts"]),
         "model_floor": _identifier(value["model_floor"]),
+        "model_strength_order": _id_list(value["model_strength_order"]),
         "effort_floor": _identifier(value["effort_floor"]),
         "verbosity_floor": value["verbosity_floor"],
         "agent_sha256": _hash(value["agent_sha256"]),
@@ -115,6 +116,13 @@ def _validate_role(value):
         raise SchemaError("INVALID_VERBOSITY_FLOOR")
     if result["model_id"] not in result["allowed_models"] or result["effort"] not in result["allowed_efforts"]:
         raise SchemaError("ROLE_VALUE_NOT_DECLARED")
+    if (
+        result["model_floor"] not in result["allowed_models"]
+        or set(result["model_strength_order"]) != set(result["allowed_models"])
+    ):
+        raise SchemaError("MODEL_STRENGTH_ORDER_MISMATCH")
+    if result["model_strength_order"].index(result["model_id"]) < result["model_strength_order"].index(result["model_floor"]):
+        raise SchemaError("ROLE_MODEL_FLOOR_VIOLATION")
     if not isinstance(value["skills"], list) or not isinstance(value["tools"], list):
         raise SchemaError("ROLE_SKILLS_TOOLS_REQUIRED")
     result["skills"] = [_validate_skill(item) for item in value["skills"]]
@@ -204,23 +212,24 @@ def _validate_dataset(value):
     return result
 
 
-def _validate_candidate(value):
+def _validate_candidate(value, manifest):
     if not isinstance(value, dict) or "intervention" not in value or "validation_status" not in value:
         raise SchemaError("CANDIDATE_DECLARATION_REQUIRED")
     if set(value) - set(CANDIDATE_FIELDS):
         raise SchemaError("UNKNOWN_CANDIDATE_FIELD")
     if value["validation_status"] != "UNVALIDATED" or value.get("status", "UNVALIDATED") != "UNVALIDATED":
         raise SchemaError("FROZEN_CANDIDATE_MUST_BE_UNVALIDATED")
+    supplied = _hash(value["sha256"]) if "sha256" in value else None
+    declaration_only = set(value) <= {"intervention", "validation_status", "status", "sha256"}
+    if not declaration_only:
+        result = validate_candidate_metadata(value, manifest)
+        if supplied is not None and supplied != result["sha256"]:
+            raise SchemaError("CANDIDATE_HASH_MISMATCH")
+        return result
+    _exact_keys(value, ("intervention", "validation_status"), ("status", "sha256"))
     result = copy.deepcopy(value)
-    intervention = value["intervention"]
-    _exact_keys(intervention, ("class", "parameters"))
-    if intervention["class"] not in INTERVENTION_CLASSES:
-        raise SchemaError("UNSUPPORTED_INTERVENTION_CLASS")
-    _exact_keys(intervention["parameters"], PARAMETER_KEYS[intervention["class"]])
-    if "sha256" in result:
-        supplied = _hash(result.pop("sha256"))
-    else:
-        supplied = None
+    result.pop("sha256", None)
+    result["intervention"] = _validate_intervention(result["intervention"], manifest)
     digest = hashlib.sha256(canonical_json(result)).hexdigest()
     if supplied is not None and supplied != digest:
         raise SchemaError("CANDIDATE_HASH_MISMATCH")
@@ -316,25 +325,10 @@ def _validate_manifest(value):
         raise SchemaError("INVALID_CI_REQUIREMENT")
     if result["execution"]["parallelism"] < 1 or result["execution"]["timeout_seconds"] < 1:
         raise SchemaError("INVALID_EXECUTION_LIMIT")
-    result["candidate"] = _validate_candidate(value["candidate"])
     for key in ("routing_policies", "conditions", "handoff_policies", "context_sections", "retrieval_policies", "retry_policies", "cache_policies"):
         if key in value:
             result[key] = _validate_policy_map(value[key], key)
-    declaration_only = set(value["candidate"]) <= {
-        "intervention", "validation_status", "status", "sha256",
-    }
-    intervention = result["candidate"]["intervention"]
-    if (
-        declaration_only and intervention["class"] == "conditional_invocation"
-        and "conditions" not in result
-    ):
-        # A declaration-only fixture describes one ordinary enabled condition;
-        # materialize that declaration so normal semantic/safety checks still run.
-        condition_id = _identifier(intervention["parameters"]["condition_id"])
-        result["conditions"] = {
-            condition_id: {"enabled": True, "protected": False, "category": "general"},
-        }
-    result["candidate"]["intervention"] = _validate_intervention(intervention, result)
+    result["candidate"] = _validate_candidate(value["candidate"], result)
     for key in ("arm",):
         if key in value:
             result[key] = _identifier(value[key])
@@ -476,6 +470,7 @@ def validate_controlled_compare(control, candidate, declared_intervention=None):
     candidate_declaration = candidate.get("candidate", {}).get("intervention")
     if candidate_declaration != declaration:
         raise SchemaError("UNDECLARED_CANDIDATE_DELTA")
+    declaration = _validate_intervention(declaration, control)
     differences = _differences(control, candidate)
     allowed = []
     metadata = {

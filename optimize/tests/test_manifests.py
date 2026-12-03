@@ -30,6 +30,7 @@ def role(model="model-a", effort="high"):
         "allowed_models": [model],
         "allowed_efforts": ["medium", "high"],
         "model_floor": model,
+        "model_strength_order": [model],
         "effort_floor": effort,
         "verbosity_floor": "standard",
         "agent_sha256": "c" * 64,
@@ -57,6 +58,9 @@ def synthetic_manifest():
         "routing": {
             "version": "1", "sha256": "2" * 64,
             "policies": {"routing-a": {"version": "1", "sha256": "3" * 64, "protected": False}},
+        },
+        "conditions": {
+            "condition-a": {"enabled": True, "protected": False, "category": "general"},
         },
         "skills": {"skill-a": {"version": "1", "sha256": "a" * 64}},
         "tools": {"tool-a": {"version": "1", "sha256": "b" * 64}},
@@ -118,6 +122,36 @@ def synthetic_manifest():
     }
 
 
+def synthetic_built_candidate():
+    return {
+        "schema": "restricted-candidate/v1",
+        "status": "UNVALIDATED",
+        "validation_status": "UNVALIDATED",
+        "observation": "OBSERVED_TRACE_PATTERN",
+        "analysis_run_ids": ["run-a"],
+        "evidence_refs": ["synthetic-evidence-ref"],
+        "evidence_metrics": [{"metric": "total_tokens", "value": "1900", "label": "DERIVED"}],
+        "measured_magnitude": {"label": "DERIVED", "value": "1900", "unit": "tokens"},
+        "proposed_cause": {"label": "HYPOTHESIZED", "code": "HYPOTHESIZED_CONTRIBUTOR"},
+        "intervention": {
+            "class": "conditional_invocation",
+            "parameters": {"condition_id": "condition-a", "enabled": False},
+        },
+        "token_saving_mechanism": "AVOID_UNNECESSARY_INVOCATIONS",
+        "quality_risks": ["QUALITY_REGRESSION"],
+        "risk_exposing_tasks": ["task-a"],
+        "required_metrics": ["total_tokens", "quality_score"],
+        "rollback": "DISCARD_UNINSTALLED_CANDIDATE",
+    }
+
+
+def rehash_candidate(candidate):
+    candidate = copy.deepcopy(candidate)
+    candidate.pop("sha256", None)
+    candidate["sha256"] = hashlib.sha256(canonical_json(candidate)).hexdigest()
+    return candidate
+
+
 class ManifestFreezeTests(unittest.TestCase):
     def test_canonical_json_sha256_and_exclusive_write(self):
         value = synthetic_manifest()
@@ -154,6 +188,59 @@ class ManifestFreezeTests(unittest.TestCase):
                 freeze_manifest(value, Path(directory) / "manifest.json")
         value = synthetic_manifest()
         value["uncontrolled"] = True
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(SchemaError):
+                freeze_manifest(value, Path(directory) / "manifest.json")
+
+    def test_direct_candidate_nested_metadata_is_strictly_validated(self):
+        mutations = (
+            ("observation", lambda value: value.update(observation={
+                "label": "OBSERVED", "raw_prompt": "synthetic-secret-canary",
+            })),
+            ("cause", lambda value: value["proposed_cause"].update(
+                raw_prompt="synthetic-secret-canary",
+            )),
+            ("metric", lambda value: value["evidence_metrics"][0].update(
+                url="https://synthetic.invalid/secret-canary",
+            )),
+            ("magnitude", lambda value: value["measured_magnitude"].update(
+                path="/synthetic/secret-canary",
+            )),
+            ("evidence_ref", lambda value: value.update(
+                evidence_refs=["https://synthetic.invalid/secret-canary"],
+            )),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for index, (name, mutate) in enumerate(mutations):
+                with self.subTest(name=name):
+                    value = synthetic_manifest()
+                    value["conditions"] = {
+                        "condition-a": {"enabled": True, "protected": False, "category": "general"},
+                    }
+                    candidate = synthetic_built_candidate()
+                    mutate(candidate)
+                    value["candidate"] = rehash_candidate(candidate)
+                    with self.assertRaises(SchemaError) as caught:
+                        freeze_manifest(value, Path(directory) / ("candidate-%d.json" % index))
+                    self.assertNotIn("secret-canary", str(caught.exception))
+
+    def test_direct_candidate_support_must_be_analysis_or_development(self):
+        value = synthetic_manifest()
+        value["conditions"] = {
+            "condition-a": {"enabled": True, "protected": False, "category": "general"},
+        }
+        candidate = synthetic_built_candidate()
+        candidate["analysis_run_ids"] = ["run-h"]
+        value["candidate"] = rehash_candidate(candidate)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(SchemaError) as caught:
+                freeze_manifest(value, Path(directory) / "manifest.json")
+        self.assertEqual(str(caught.exception), "CANDIDATE_SUPPORT_NOT_ANALYSIS_OR_DEVELOPMENT")
+
+    def test_declaration_only_condition_must_be_explicitly_declared(self):
+        value = synthetic_manifest()
+        value.pop("conditions")
+        self.assertNotIn("conditions", value)
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(SchemaError):
                 freeze_manifest(value, Path(directory) / "manifest.json")
@@ -241,11 +328,38 @@ class ControlledCompareTests(unittest.TestCase):
         candidate = copy.deepcopy(control)
         candidate.update(arm="candidate", run_ids=["run-c"], started_at="2026-01-01T00:00:00Z")
         control.update(arm="control", run_ids=["run-a"], started_at="2025-01-01T00:00:00Z")
+        for manifest in (control, candidate):
+            worker = manifest["agents"]["worker"]
+            worker.update({
+                "allowed_models": ["model-a", "model-b"],
+                "model_floor": "model-b",
+                "model_strength_order": ["model-b", "model-a"],
+            })
         candidate["agents"]["worker"]["model_id"] = "model-b"
         declared = {"class": "model_selection", "parameters": {"role": "worker", "model_id": "model-b"}}
         candidate["candidate"]["intervention"] = declared
         result = validate_controlled_compare(control, candidate, declared)
         self.assertTrue(result["valid"])
+
+    def test_controlled_compare_applies_intervention_safety_semantics(self):
+        control = synthetic_manifest()
+        control["conditions"] = {
+            "condition-a": {"enabled": True, "protected": False, "category": "general"},
+        }
+        candidate = copy.deepcopy(control)
+        for manifest in (control, candidate):
+            role = manifest["agents"]["security-reviewer"]
+            role["allowed_models"] = ["model-a", "model-b"]
+            role["model_strength_order"] = ["model-b", "model-a"]
+        candidate["agents"]["security-reviewer"]["model_id"] = "model-b"
+        declared = {
+            "class": "model_selection",
+            "parameters": {"role": "security-reviewer", "model_id": "model-b"},
+        }
+        candidate["candidate"]["intervention"] = declared
+        with self.assertRaises(SchemaError) as caught:
+            validate_controlled_compare(control, candidate, declared)
+        self.assertEqual(str(caught.exception), "PROTECTED_ROLE_MODEL_FLOOR")
 
     def test_every_uncontrolled_control_difference_invalid(self):
         mutations = [
