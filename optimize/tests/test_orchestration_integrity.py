@@ -6,7 +6,9 @@ import json
 import unittest
 from unittest import mock
 
-from optimize.experiments import LIMITATIONS, rehash_report, stage_manifest, write_artifacts
+from optimize.experiments import (
+    LIMITATIONS, _validate_report, evaluate_and_write, rehash_report, stage_manifest,
+)
 from optimize.schemas import SchemaError, validate_run_record
 from optimize.tests.test_candidates import synthetic_hypothesis
 from optimize.tests.test_experiments import SyntheticExperiment
@@ -194,26 +196,30 @@ class GlobalHoldoutLedgerTests(SyntheticExperiment):
         second = copy.deepcopy(self.manifest)
         second["experiment_id"] = "synthetic-experiment-two"
         with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
-            stage_manifest(copy.deepcopy(self.manifest), self.manifest["experiment_id"])
+            stage_manifest(
+                copy.deepcopy(self.manifest), self.manifest["experiment_id"], *self.support_records(),
+            )
             with self.assertRaises(SchemaError) as caught:
-                stage_manifest(second, second["experiment_id"])
+                stage_manifest(second, second["experiment_id"], *self.support_records())
         self.assertEqual(str(caught.exception), "HOLDOUT_ALREADY_CONSUMED")
 
     def test_changed_candidate_cannot_reuse_the_same_global_holdout(self):
         second = copy.deepcopy(self.manifest)
         second["experiment_id"] = "synthetic-experiment-two"
-        second["candidate"]["evidence_metrics"][0]["value"] = "1"
+        second["candidate"]["quality_risks"].append("RELIABILITY_REGRESSION")
         second["candidate"] = rehash_candidate(second["candidate"])
         with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
-            stage_manifest(copy.deepcopy(self.manifest), self.manifest["experiment_id"])
+            stage_manifest(
+                copy.deepcopy(self.manifest), self.manifest["experiment_id"], *self.support_records(),
+            )
             with self.assertRaises(SchemaError) as caught:
-                stage_manifest(second, second["experiment_id"])
+                stage_manifest(second, second["experiment_id"], *self.support_records())
         self.assertEqual(str(caught.exception), "HOLDOUT_ALREADY_CONSUMED")
 
     def test_global_ledger_is_dataset_split_and_exact_holdout_bound(self):
         with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
             _frozen, destination = stage_manifest(
-                copy.deepcopy(self.manifest), self.manifest["experiment_id"],
+                copy.deepcopy(self.manifest), self.manifest["experiment_id"], *self.support_records(),
             )
             ledgers = list((self.root / "runs" / "holdout-ledgers").glob("*.json"))
             self.assertEqual(len(ledgers), 1)
@@ -230,8 +236,8 @@ class GlobalHoldoutLedgerTests(SyntheticExperiment):
         valid["experiment_id"] = "synthetic-experiment-two"
         with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
             with self.assertRaises(SchemaError):
-                stage_manifest(invalid, invalid["experiment_id"])
-            stage_manifest(valid, valid["experiment_id"])
+                stage_manifest(invalid, invalid["experiment_id"], *self.support_records())
+            stage_manifest(valid, valid["experiment_id"], *self.support_records())
 
     def test_cli_support_failure_neither_consumes_nor_opens_holdout(self):
         from optimize import cli
@@ -292,9 +298,8 @@ class ArtifactBoundaryInvariantTests(SyntheticExperiment):
                 report = self.compare()
                 mutate(report)
                 rehash_report(report)
-                with mock.patch("optimize.experiments.RUNS_ROOT", self.root / ("runs-" + name)):
-                    with self.assertRaises(SchemaError):
-                        write_artifacts(report, self.frozen["experiment_id"])
+                with self.assertRaises(SchemaError):
+                    _validate_report(report, self.frozen["experiment_id"])
 
     def test_exact_fixed_artifact_values_survive_rehash(self):
         report = self.compare()
@@ -309,7 +314,9 @@ class ArtifactBoundaryInvariantTests(SyntheticExperiment):
         self.assertIs(report["manifest"]["execution"]["network"], False)
         rehash_report(report)
         with mock.patch("optimize.experiments.RUNS_ROOT", self.root / "runs"):
-            destination = write_artifacts(report, self.frozen["experiment_id"])
+            report, destination = evaluate_and_write(
+                self.frozen, self.runs, self.usage, self.frozen["experiment_id"],
+            )
         self.assertTrue((destination / "report.json").is_file())
 
 

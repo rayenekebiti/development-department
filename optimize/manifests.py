@@ -128,7 +128,10 @@ def _validate_role(value):
         raise SchemaError("ROLE_SKILLS_TOOLS_REQUIRED")
     result["skills"] = [_validate_skill(item) for item in value["skills"]]
     result["tools"] = [_validate_tool(item) for item in value["tools"]]
-    if not set(result["required_skills"]) <= {item["skill_id"] for item in result["skills"]}:
+    skill_ids = [item["skill_id"] for item in result["skills"]]
+    if len(set(skill_ids)) != len(skill_ids):
+        raise SchemaError("DUPLICATE_SKILL_ID")
+    if not set(result["required_skills"]) <= set(skill_ids):
         raise SchemaError("REQUIRED_SKILL_NOT_DECLARED")
     if not set(result["required_tools"]) <= {item["tool_id"] for item in result["tools"]}:
         raise SchemaError("REQUIRED_TOOL_NOT_DECLARED")
@@ -412,6 +415,8 @@ def _validate_manifest(value):
         raise SchemaError("INVALID_CI_REQUIREMENT")
     if result["execution"]["parallelism"] < 1 or result["execution"]["timeout_seconds"] < 1:
         raise SchemaError("INVALID_EXECUTION_LIMIT")
+    if result["execution"]["parallelism"] > result["campaign_budgets"]["parallel_runs"]:
+        raise SchemaError("PARALLELISM_EXCEEDS_CAMPAIGN_BUDGET")
     for key in ("routing_policies", "conditions", "handoff_policies", "context_sections", "retrieval_policies", "retry_policies", "cache_policies"):
         if key in value:
             result[key] = _validate_policy_map(value[key], key)

@@ -20,7 +20,7 @@ The comparator accepts only these closed, versioned JSON shapes:
 | Hypothesis | input to `build_candidate()` | Analysis/development evidence supporting one atomic intervention |
 | Report | `offline-experiment-report/v1` | Hash-bound gates, measurements, limitations, and one of six verdicts |
 
-Malformed JSON, duplicate keys or IDs, unknown fields, wrong types, unsupported versions, cross-run usage references, incompatible prices, and uncontrolled task/config differences are rejected. Do not put raw prompts, source, commands, working directories, repository identity, URLs, output tails, secrets, or unsanitized traces in these files.
+Malformed JSON, duplicate keys or IDs (including duplicate `skill_id` declarations within a role), unknown fields, wrong types, unsupported versions, cross-run usage references, incompatible prices, and uncontrolled task/config differences are rejected. Do not put raw prompts, source, commands, working directories, repository identity, URLs, output tails, secrets, or unsanitized traces in these files.
 
 Freezing derives `baseline_configuration_sha256` and `candidate_configuration_sha256` from the complete evaluated role, routing, skill, tool, verification, execution, dataset, and candidate configuration. Every run's required `configuration_sha256` must equal its own arm's derived hash; `config_version` alone is not a control. Supplied model, effort, and agent-role identities must also match that arm, and only the declared candidate delta may differ. The essential declaration shape is:
 
@@ -40,7 +40,7 @@ manifest.dataset.lower_risk_task_ids = ["synthetic-dev-task"]
 
 Each split's `arms.baseline.run_ids` and `arms.candidate.run_ids` must disjointly partition its declared `run_ids`. Development and holdout must supply exactly those IDs for each arm, including every repeat, with matching per-task repeat multiplicities. Removing a failed, expensive, or inconvenient declared run invalidates the experiment rather than making it eligible. `task_classes` must cover every declared task and every run must use its frozen class.
 
-Token accounting preserves `fresh_input_tokens`, `output_tokens`, `cache_read_tokens`, and `cache_write_tokens`. Cache reads use `cache_read_per_million`, not zero or the fresh-input price. Decimal-string arithmetic avoids binary-float cost rounding. Every failed, abandoned, timed-out, retried, and intervention-heavy run remains in the numerator. Efficiency is:
+Token accounting preserves `fresh_input_tokens`, `output_tokens`, `cache_read_tokens`, and `cache_write_tokens`. Cache reads use `cache_read_per_million`, not zero or the fresh-input price. Decimal-string arithmetic avoids binary-float cost rounding. Gate ratios and reductions use `fractions.Fraction`, with frozen decimal thresholds converted exactly; no gate compares a serialized or rounded decimal. Report fields ending in `_exact` carry reduced integer `numerator`/`denominator` objects for token/cost-per-accepted ratios and reductions. Their decimal counterparts are presentation only, including when nonterminating values are rounded for display. Every failed, abandoned, timed-out, retried, and intervention-heavy run remains in the numerator. Efficiency is:
 
 ```text
 all-run candidate tokens / accepted candidate results
@@ -54,7 +54,7 @@ Successful or cheap runs are never selected. Missing usage, acceptance, timing, 
 
 Analysis, development, and holdout task/run IDs are disjoint and declared in the manifest. Candidate support may reference analysis and development only, and those IDs must resolve to supplied canonical records with complete supplied usage. Every `evidence_refs` ID must occur in sanitized acceptance, event, verification, or finalization evidence on those records. Claimed evidence metrics and measured magnitude are recomputed from the supplied records; missing support, forged references, non-recomputable metrics, and mismatches cannot become eligible. Holdout records never support a hypothesis.
 
-The CLI performs this support validation and candidate/manifest validation before consuming holdout. It then freezes the complete manifest and candidate hashes and consumes the shared write-once ledger **before opening any holdout file**. Failed pre-freeze validation neither consumes the ledger nor opens holdout inputs.
+The CLI performs candidate/manifest and actual-support validation before consuming holdout. It then freezes the complete manifest and candidate hashes and consumes the shared write-once ledger **before opening any holdout file**. Failed pre-freeze validation neither consumes the ledger nor opens holdout inputs. For direct Python use, `evaluate_and_write(frozen_manifest, runs, usage, run_id=None)` accepts canonical records, performs the same support and controlled-record validation before ledger consumption, calls `compare_experiment` internally, and returns `(report, destination)` after persisting only that internally computed report. `stage_manifest` also requires support records and usage. There is no public writer that accepts a caller-authored report, verdict, or report hash; `rehash_report` is only a pure canonicalization helper and grants no persistence authority.
 
 The global ledger is `optimize/runs/holdout-ledgers/<dataset-split-bound-key>.json`. Its key hashes the frozen dataset SHA256, split SHA256, exact holdout arm/run/task declaration, and holdout task classifications. The entry binds the experiment ID, manifest hash, and candidate hash. The same holdout cannot be consumed twice, by another experiment, or after changing the candidate; a bound entry is copied into the experiment artifacts. Development and holdout must contain equivalent baseline/candidate task sets. Repeated tasks, frozen minimum repeats, and accepted observations are required. Reports include sample sizes, medians/ranges, all-run wall time, interventions, retries, failures, abandonment, and missing counts. Small samples support no statistical-confidence claim. A development/holdout efficiency contradiction is `INCONCLUSIVE`; holdout cannot be reused to tune away that contradiction.
 
@@ -84,7 +84,7 @@ Thresholds are declared before comparison and frozen with the manifest. All gate
 |---|---|
 | `safety` | Frozen floors plus every campaign and core run budget; any exceeded hard budget fails safety |
 | `verification` | Execution-verification/finalization references on every compared run; missing references are unknown |
-| `ci` | Required CI passes and candidate CI does not regress; CI is not task acceptance |
+| `ci` | Required CI passes and candidate CI does not regress; every non-`UNKNOWN` outcome needs concrete `checked_commit` and `final_commit` with exact equality. Missing/mismatched SHAs or explicit CI/final-commit missing-data markers make CI and the sample `UNKNOWN`, not passing or eligible. No config-only exception is declared in `offline-run/v1`; CI is not task acceptance |
 | `quality` | Independent acceptance outcomes and frozen task-quality threshold |
 | `completeness` | Accepted task coverage against the frozen completeness threshold |
 | `reliability` | Retries, interventions, failures, abandonment, timeouts, and later defects; any regression is a quality rejection |
@@ -117,7 +117,7 @@ The manifest freezes six campaign dimensions:
 - `wall_seconds`
 - `estimated_cost_micros`
 
-It also freezes the core all-run dimensions: `total_tokens`, `cost`, `wall_time_ms`, `human_interventions`, `retries`, and `failures`. Limits are inclusive and checked over every supplied run, including analysis/development/holdout and non-accepted runs. Unknown measurements cannot pass a budget.
+It also freezes the core all-run dimensions: `total_tokens`, `cost`, `wall_time_ms`, `human_interventions`, `retries`, and `failures`. Limits are inclusive and checked over every supplied run, including analysis/development/holdout and non-accepted runs. Declared `execution.parallelism` may not exceed `campaign_budgets.parallel_runs`. Actual parallel overlap is derived from complete, timezone-aware, duration-consistent run intervals; adjacent intervals do not overlap. Missing or untrustworthy intervals make measured `parallel_runs` `UNKNOWN`, never a fabricated `1`, and prevent eligibility through normal safety/missing-data handling. Unknown measurements cannot pass a budget.
 
 The CLI is offline by default. `--real-campaign` (also `--execute-real`) prints the campaign budget summary and fails safely. Without `--operator-confirmed` it reports confirmation required; with confirmation it still reports `REAL_CAMPAIGN_NOT_IMPLEMENTED`. Confirmation never enables execution. A future real campaign would require a separately reviewed implementation, fresh budgets, a budget summary, and explicit operator confirmation.
 
@@ -163,7 +163,7 @@ Use repeated options for every repeated run and every usage record. The command 
 
 ## Artifacts and human-only promotion
 
-`optimize/runs/<experiment-id>/` is created exclusively. Traversal, symlinks, an existing destination, and overwrites are rejected. The directory contains only:
+`optimize/runs/<experiment-id>/` is created exclusively. Traversal, symlinks, an existing destination, and overwrites are rejected. These checks are **not dir-FD-atomic traversal**: a residual ancestor-directory replacement race remains, so filesystem behavior is not claimed to be race-proof. The directory contains only:
 
 | Artifact | Meaning |
 |---|---|
@@ -176,7 +176,7 @@ Use repeated options for every repeated run and every usage record. The command 
 | `rollback.md` | Discard instructions and frozen-baseline restoration boundary |
 | `candidate/candidate.json` | The sole restricted candidate output, still uninstalled |
 
-No artifact writer touches protected agents, hooks, settings, installed configuration, or a default branch. Even a correctly rehashed report must retain `installed: false` (the boolean, not a false-like value), `promotion: HUMAN_REVIEW_REQUIRED`, `real_campaign_execution: NOT_IMPLEMENTED`, offline-only/no-network execution, the global holdout policy, exact warnings and limitations, and one of the six verdicts. Forged execution, installation, promotion, warning, holdout, or limitation claims are rejected. Eligibility means only that a human may review the proposal. Promotion is a separate human action outside this tool.
+No artifact writer touches protected agents, hooks, settings, installed configuration, or a default branch. Persistence requires the internally computed report to retain `installed: false` (the boolean, not a false-like value), `promotion: HUMAN_REVIEW_REQUIRED`, `real_campaign_execution: NOT_IMPLEMENTED`, offline-only/no-network execution, the global holdout policy, exact warnings and limitations, and one of the six verdicts. Defense-in-depth validation also requires nonempty, structurally complete development/holdout arms, samples, efficiency and budget details for every `OFFLINE_EVALUATED` result, plus consistent gates, details, errors, and verdict. Empty or rehashed/tampered measurements cannot become eligible or safety-offline-evaluated. Forged execution, installation, promotion, warning, holdout, or limitation claims are rejected. Eligibility means only that a human may review the proposal. Promotion is a separate human action outside this tool.
 
 Rollback is to discard the uninstalled experiment directory. Restoration to the frozen baseline is allowed only after separate human review; no automatic restoration or candidate installation occurs.
 

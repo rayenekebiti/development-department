@@ -272,12 +272,6 @@ def validate_run_record(value):
         result[key] = _optional_integer(value[key]) if key in value else missing()
     result["ci"] = _validate_ci(value["ci"]) if "ci" in value else missing()
     result["acceptance"] = _validate_acceptance(value["acceptance"]) if "acceptance" in value else missing()
-    if (
-        not _is_missing(result["ci"]) and not _is_missing(result["ci"]["checked_commit"])
-        and not _is_missing(result["final_commit"])
-        and result["ci"]["checked_commit"] != result["final_commit"]
-    ):
-        _error("CI_COMMIT_MISMATCH")
     if not _is_missing(result["acceptance"]):
         outcome_name = None if _is_missing(result["outcome"]) else result["outcome"].upper()
         if result["acceptance"]["outcome"] not in ("UNKNOWN", outcome_name):
@@ -295,7 +289,8 @@ def validate_run_record(value):
         if absent:
             inferred.add(key)
     for key, marker in (
-        ("duration_ms", "timing"), ("retries", "retries"),
+        ("duration_ms", "timing"), ("started_at", "timing"), ("finished_at", "timing"),
+        ("retries", "retries"),
         ("human_interventions", "human_interventions"), ("acceptance", "acceptance"),
         ("ci", "ci"), ("repository", "repository"), ("base_commit", "base_commit"),
         ("final_commit", "final_commit"), ("model", "model"), ("effort", "effort"),
@@ -304,6 +299,12 @@ def validate_run_record(value):
     ):
         if _is_missing(result[key]):
             inferred.add(marker)
+    if not _is_missing(result["ci"]) and result["ci"]["outcome"] != "UNKNOWN" and (
+        _is_missing(result["ci"]["checked_commit"])
+        or _is_missing(result["final_commit"])
+        or result["ci"]["checked_commit"] != result["final_commit"]
+    ):
+        inferred.add("ci")
     if (
         not _is_missing(result["acceptance"])
         and result["acceptance"]["outcome"] == "ACCEPTED"
