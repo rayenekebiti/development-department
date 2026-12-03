@@ -600,6 +600,12 @@ def validate_candidate_support(manifest, runs, usage):
         raise SchemaError("DUPLICATE_USAGE_ID")
     if any(record["run_id"] not in set(run_ids) for record in canonical_usage):
         raise SchemaError("CROSS_RUN_USAGE_REFERENCE")
+    for run in canonical_runs:
+        declared = manifest["dataset"]["splits"][run["split"]]
+        if run["run_id"] not in declared["run_ids"] or run["task_id"] not in declared["task_ids"]:
+            raise SchemaError("UNDECLARED_SPLIT_RECORD")
+        if run["arm"] not in ("control", "baseline", "candidate"):
+            raise SchemaError("UNCONTROLLED_ARM")
     _reconcile_declared_runs(manifest, canonical_runs, ("analysis", "development"))
 
     candidate = manifest.get("candidate", {})
