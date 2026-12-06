@@ -87,11 +87,40 @@ class SandboxRunnerTest(unittest.TestCase):
             f"printf '#!/bin/sh\\n' > '{self.repo}/.git/hooks/post-checkout'; "
             f"git -C '{self.repo}' config core.fsmonitor 'sh -c planted'")
         result = self.run_launcher("--project", self.repo, "--no-build")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 3, result.stderr)
         self.assertIn("changed git hooks or git config", result.stderr)
         self.assertIn("post-checkout", result.stderr)
         self.assertIn("fsmonitor", result.stderr)
+        self.assertIn("down --remove-orphans", self.log.read_text())
         self.assertFalse(self.project_lock().exists())
+
+    def test_symlinked_hooks_directory_is_reported(self):
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        self.env["DOCKER_RUN_EFFECT"] = (
+            f"mv '{self.repo}/.git/hooks' '{self.base}/old-hooks'; "
+            f"ln -s '{elsewhere}' '{self.repo}/.git/hooks'")
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(f"-> {elsewhere}", result.stderr)
+
+    def test_symlinked_hook_file_is_reported(self):
+        target = self.base / "payload"
+        target.write_text("#!/bin/sh\n")
+        self.env["DOCKER_RUN_EFFECT"] = f"ln -s '{target}' '{self.repo}/.git/hooks/pre-commit'"
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(f"pre-commit -> {target}", result.stderr)
+
+    def test_control_characters_cannot_hide_the_warning(self):
+        self.env["DOCKER_RUN_EFFECT"] = (
+            f"git -C '{self.repo}' config core.fsmonitor \"$(printf 'x\\033[2J\\033[1A\\rok')\"")
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertNotIn("\x1b", result.stderr)
+        self.assertNotIn("\r", result.stderr)
+        self.assertTrue(result.stderr.rstrip().splitlines()[-1].startswith("WARNING: git hooks or config changed"),
+                        result.stderr)
 
 
 if __name__ == "__main__":
