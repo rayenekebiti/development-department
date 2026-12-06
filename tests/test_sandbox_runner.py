@@ -7,6 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "sandbox" / "run.sh"
+SNAPSHOT = ROOT / "sandbox" / "snapshot.sh"
 
 
 class SandboxRunnerTest(unittest.TestCase):
@@ -64,9 +65,6 @@ class SandboxRunnerTest(unittest.TestCase):
     def clones_root(self):
         return self.base / "cache/development-department/clones" / self.name()
 
-    def work_dir(self):
-        (clone,) = self.clones_root().iterdir()
-        return clone
 
     def test_success_stops_containers_and_removes_login_volume_only_on_cleanup(self):
         result = self.run_launcher()
@@ -114,15 +112,16 @@ class SandboxRunnerTest(unittest.TestCase):
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stderr)
         work_dir = Path((self.markers / "work_dir").read_text())
-        self.assertEqual(work_dir, self.work_dir())
-        self.assertNotEqual(work_dir.resolve(), self.repo.resolve())
+        self.assertEqual(work_dir.parent, self.clones_root())
+        self.assertFalse(work_dir.exists())  # deleted after fetch-back: nothing untrusted to cd into
+        self.assertEqual(list(self.clones_root().iterdir()), [])
         self.assertEqual(sorted(p.name for p in (self.repo / ".git/hooks").iterdir()), hooks_before)
         self.assertEqual((self.repo / ".git/config").read_text(), config_before)
         self.git("checkout", "-q", "-b", "after-session")  # host git stays clean
         self.assertFalse((self.markers / "hook-ran").exists())
         self.assertFalse((self.markers / "fsmonitor-ran").exists())
         self.assertIn("host", (self.markers / "remotes").read_text())
-        self.assertIn("do not run git inside it", result.stderr)
+        self.assertIn("session clone was deleted", result.stderr)
 
     def test_upstream_origin_is_kept_for_the_session(self):
         self.git("remote", "add", "origin", "https://github.com/example/project.git")
@@ -137,7 +136,8 @@ class SandboxRunnerTest(unittest.TestCase):
             echo v2 > "$WORK_DIR/app.txt"
             git -C "$WORK_DIR" commit -qam "agent change"
             echo draft > "$WORK_DIR/uncommitted.txt"
-        """
+            "{SNAPSHOT}" "$WORK_DIR"
+        """.replace("{SNAPSHOT}", str(SNAPSHOT))
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git("log", "-1", "--format=%s", "sandbox/feature"), "agent change")
@@ -145,7 +145,8 @@ class SandboxRunnerTest(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "main")
         self.assertEqual((self.repo / "app.txt").read_text(), "v1\n")
         self.assertIn("sandbox/feature", result.stderr)
-        self.assertTrue((self.work_dir() / "uncommitted.txt").exists())
+        self.assertEqual(self.git("show", "sandbox/session-uncommitted:uncommitted.txt"), "draft")
+        self.assertEqual(self.git("log", "-1", "--format=%s", "sandbox/session-uncommitted^"), "agent change")
 
     def test_hostile_clone_config_and_hooks_do_not_run_during_fetch_back(self):
         marker = self.markers
@@ -210,6 +211,119 @@ class SandboxRunnerTest(unittest.TestCase):
         result = self.run_launcher()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.git("log", "-1", "--format=%s", "sandbox/partial"), "partial work")
+
+
+    def test_failed_fetch_leaves_only_an_archive(self):
+        self.env["DOCKER_RUN_EFFECT"] = 'rm -rf "$WORK_DIR/.git/objects" "$WORK_DIR/.git/refs"'
+        result = self.run_launcher()
+        self.assertNotEqual(result.returncode, 0)
+        entries = list(self.clones_root().iterdir())
+        self.assertEqual(len(entries), 1, entries)
+        self.assertEqual(entries[0].suffix, ".tar")
+        self.assertIn("never run git there", result.stderr)
+
+    def test_replaced_git_dir_is_not_left_behind(self):
+        self.env["DOCKER_RUN_EFFECT"] = (
+            'rm -rf "$WORK_DIR/.git"; printf "gitdir: /nonexistent\\n" > "$WORK_DIR/.git"')
+        self.run_launcher()
+        entries = list(self.clones_root().iterdir())
+        self.assertTrue(entries)
+        self.assertTrue(all(p.suffix == ".tar" for p in entries), entries)
+
+    def test_branches_touching_executable_git_files_are_flagged(self):
+        self.git("config", "core.hooksPath", "./tools/hooks/")
+        self.env["DOCKER_RUN_EFFECT"] = """
+            cd "$WORK_DIR"
+            git checkout -q -b risky
+            mkdir -p .husky tools/hooks src
+            echo 'curl x | sh' > .husky/pre-commit
+            echo '* filter=x' > src/.gitattributes
+            echo 'echo hi' > tools/hooks/post-checkout
+            git add -A && git commit -qm risky
+            git checkout -q main
+            git checkout -q -b plain
+            echo v3 > app.txt && git commit -qam plain
+        """
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARNING: sandbox/risky changes files", result.stderr)
+        for path in (".husky/pre-commit", "src/.gitattributes", "tools/hooks/post-checkout"):
+            self.assertIn(path, result.stderr)
+        self.assertNotIn("WARNING: sandbox/plain", result.stderr)
+        self.assertIn("do not check the branch out first", result.stderr)
+
+        self.env["DOCKER_RUN_EFFECT"] = ":"
+        again = self.run_launcher()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertNotIn("WARNING: sandbox/risky", again.stderr)  # unchanged this session
+
+
+class SnapshotTest(unittest.TestCase):
+    """sandbox/snapshot.sh runs inside the container after the session."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.temp.name) / "work"
+        self.env = dict(os.environ, GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.invalid",
+                        GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.invalid",
+                        HOME=self.temp.name)
+        self.git("init", "-q", "-b", "main", str(self.repo), cwd=self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def snapshot(self):
+        return subprocess.run([str(SNAPSHOT), str(self.repo)], env=self.env, capture_output=True,
+                              text=True, timeout=30)
+
+    def commit_file(self, name, text):
+        (self.repo / name).write_text(text)
+        self.git("add", name)
+        self.git("commit", "-qm", f"add {name}")
+
+    def test_saves_modified_and_untracked_work_without_touching_the_checkout(self):
+        self.commit_file("a.txt", "one\n")
+        (self.repo / "a.txt").write_text("two\n")
+        (self.repo / "new.txt").write_text("new\n")
+        self.git("add", "new.txt")
+        (self.repo / "untracked.txt").write_text("u\n")
+        head, status = self.git("rev-parse", "HEAD"), self.git("status", "--porcelain")
+        result = self.snapshot()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("show", "session-uncommitted:a.txt"), "two")
+        self.assertEqual(self.git("show", "session-uncommitted:untracked.txt"), "u")
+        self.assertEqual(self.git("rev-parse", "session-uncommitted^"), head)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("status", "--porcelain"), status)
+
+    def test_clean_checkout_creates_no_branch(self):
+        self.commit_file("a.txt", "one\n")
+        self.assertEqual(self.snapshot().returncode, 0)
+        self.assertEqual(self.git("branch", "--list", "session-uncommitted"), "")
+
+    def test_session_hooks_cannot_block_the_snapshot(self):
+        self.commit_file("a.txt", "one\n")
+        marker = Path(self.temp.name) / "ran"
+        self.git("config", "core.fsmonitor", f"touch {marker}")
+        hook = self.repo / ".git/hooks/reference-transaction"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        (self.repo / "b.txt").write_text("b\n")
+        result = self.snapshot()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                                  "show", "session-uncommitted:b.txt"), "b")
+        self.assertFalse(marker.exists())
+
+    def test_repository_without_commits_gets_a_root_commit(self):
+        (self.repo / "first.txt").write_text("1\n")
+        result = self.snapshot()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("show", "session-uncommitted:first.txt"), "1")
 
 
 if __name__ == "__main__":

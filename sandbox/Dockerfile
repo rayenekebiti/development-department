@@ -22,7 +22,8 @@ COPY --chown=${HOST_UID}:${HOST_GID} tools /opt/development-department/tools
 COPY --chown=${HOST_UID}:${HOST_GID} install.sh /opt/development-department/install.sh
 COPY sandbox/container-settings.json /etc/development-department/settings.json
 COPY sandbox/entrypoint.sh /usr/local/bin/development-department-entrypoint
-RUN chmod 0555 /usr/local/bin/development-department-entrypoint
+COPY sandbox/snapshot.sh /usr/local/bin/development-department-snapshot
+RUN chmod 0555 /usr/local/bin/development-department-entrypoint /usr/local/bin/development-department-snapshot
 
 USER ${HOST_UID}:${HOST_GID}
 ENV HOME=/home/node \
