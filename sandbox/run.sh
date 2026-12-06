@@ -66,30 +66,55 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 # The checkout's .git is mounted read-write so agents can commit. Git hooks and config written there
 # would run on the host at the next git command, so fingerprint them and warn about any change.
+# Symlinks are recorded by target (never followed), and a replaced or symlinked .git or hooks
+# directory changes the fingerprint too.
+git_entry() {
+  if [ -L "$1" ]; then printf 'link %s -> %s\n' "$1" "$(readlink "$1")"
+  elif [ -f "$1" ]; then printf 'file %s %s\n' "$1" "$(cksum < "$1")"
+  elif [ -d "$1" ]; then printf 'dir %s\n' "$1"
+  elif [ -e "$1" ]; then printf 'other %s\n' "$1"
+  fi
+}
 git_exec_surface() {
+  local g="$PROJECT_DIR/.git" p
   {
-    find "$PROJECT_DIR/.git/hooks" -type f -exec cksum {} + 2>/dev/null || true
-    for c in "$PROJECT_DIR/.git/config" "$PROJECT_DIR/.git/config.worktree" "$PROJECT_DIR"/.git/worktrees/*/config.worktree; do
-      if [ -f "$c" ]; then cksum "$c"; fi
+    git_entry "$g"
+    git_entry "$g/hooks"
+    if [ -d "$g/hooks" ] && [ ! -L "$g/hooks" ]; then
+      find "$g/hooks" -mindepth 1 -print 2>/dev/null | while IFS= read -r p; do git_entry "$p"; done
+    fi
+    for p in "$g/config" "$g/config.worktree" "$g/commondir" "$g/info/attributes" \
+             "$g"/worktrees/*/config.worktree; do
+      git_entry "$p"
     done
   } | LC_ALL=C sort
 }
+# Paths, link targets and config values are written by the session: strip control characters
+# so they cannot rewrite the terminal or hide the warning.
+printable() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
 git_surface_check() {
   [ -f "$LOCK_DIR/git-surface" ] || return 0
+  local changed=0
   if ! git_exec_surface | cmp -s - "$LOCK_DIR/git-surface"; then
+    changed=1
     {
       echo "WARNING: the session changed git hooks or git config in $PROJECT_DIR/.git."
       echo "These run on your machine at the next git command. Review before using git there:"
-      git_exec_surface | diff "$LOCK_DIR/git-surface" - || true
-      diff "$LOCK_DIR/config.before" "$PROJECT_DIR/.git/config" || true
+      { git_exec_surface | diff "$LOCK_DIR/git-surface" - || true; } | printable
+      if [ -f "$PROJECT_DIR/.git/config" ] && [ ! -L "$PROJECT_DIR/.git/config" ]; then
+        { diff "$LOCK_DIR/config.before" "$PROJECT_DIR/.git/config" || true; } | printable
+      fi
+      echo "WARNING: git hooks or config changed (see above). Inspect $PROJECT_DIR/.git before running git there."
     } >&2
   fi
   rm -f "$LOCK_DIR/git-surface" "$LOCK_DIR/config.before"
+  return "$changed"
 }
 
 cleanup() {
   status=$?
-  git_surface_check
+  # Exit 3 so scripts notice; the warning itself is printed above.
+  if ! git_surface_check && [ "$status" = 0 ]; then status=3; fi
   if [ "$CLEANUP" = 1 ]; then
     if ! "${COMPOSE[@]}" down --volumes --remove-orphans; then status=1; fi
   else
@@ -101,7 +126,7 @@ cleanup() {
 }
 trap cleanup EXIT
 git_exec_surface > "$LOCK_DIR/git-surface"
-cp "$PROJECT_DIR/.git/config" "$LOCK_DIR/config.before"
+cp "$PROJECT_DIR/.git/config" "$LOCK_DIR/config.before" 2>/dev/null || : > "$LOCK_DIR/config.before"
 
 if [ "$BUILD" = 1 ]; then
   "${COMPOSE[@]}" build agent
