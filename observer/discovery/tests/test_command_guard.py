@@ -84,10 +84,28 @@ class GitOptionTest(unittest.TestCase):
             "echo ok; gi[t] diff --output=/tmp/x", "echo `printf git` diff --output=/tmp/x",
         ):
             self.assertDenied(command)
-        # `$HOME` stays allowed (it is the evidence-runner path); other commands may still use globs as arguments
-        for command in ("ls *", "echo $HOME", 'python3 -I "$HOME"/x.py', "python3 -m unittest discover -s tests"):
-            self.assertIsNone(command_guard.reason(command, ""), command)
-        self.assertTrue(command_guard.reason("echo $HOMEX", ""))
+        # `$HOME` is allowed only as the start of the evidence-runner path
+        self.assertIsNone(command_guard.reason(
+            'python3 -I "$HOME"/.claude/hooks/team/verification.py finalize --evidence abc', ""))
+        for command in ("echo $HOME", "echo $HOMEX", "git diff $HOME", "HOME=git; $HOME diff --output=/tmp/x",
+                        'python3 -I "$HOME"/x.py'):
+            self.assertDenied(command)
+
+    def test_only_the_commands_the_launcher_allows_pass(self):
+        # a segment's first word must be git, pwd, python3 (test command or evidence runner): every wrapper,
+        # keyword, assignment, redirection prefix or odd spelling is refused because it is not a known command
+        for command in (
+            "env git diff --output=/tmp/x", "command git diff --output=/tmp/x", "time git diff --output=/x",
+            "xargs git diff --output=/tmp/x", "sudo git status", "if git status; then pwd; fi",
+            "while true; do git diff --output=/x; done", "eval git status", "exec git status",
+            ">/tmp/x git status", "git status >/tmp/x", "git status 2>/tmp/x", "git status > /tmp/x",
+            "git status | tee /tmp/x", "! git status", "{ git status; }", "nohup git status", "sh -c 'git status'",
+            "bash -c 'git status'", "FOO=1 git status", "echo a && git status", "ls", "cat /etc/passwd",
+            "python3 -c 'print(1)'", "python3 x.py", "python3 -m unittest discover -s tests -k x",
+            "python3 -m pytest", "pwd -P", "cd /tmp", "echo hi", "true", "ln -s a b", "git; echo hi",
+            "/usr/bin/gi[t] status", "gi\\t status; rm x", "/bin/pwd",
+        ):
+            self.assertDenied(command)
 
     def test_comments_that_hide_a_command_from_the_parser_are_rejected(self):
         # bash: two commands, the quotes sit inside comments. shlex without comments: one quoted word.
@@ -110,8 +128,8 @@ class GitOptionTest(unittest.TestCase):
             self.assertDenied(command)
 
     def test_subshell_grouping_is_still_allowed(self):
-        for command in ("(git status)", "echo a&&(git status)", "git status;(git diff --stat)",
-                        "git status | (cat)"):
+        for command in ("(git status)", "pwd&&(git status)", "git status;(git diff --stat)",
+                        "git status && (git diff; pwd)", "git status &"):
             self.assertIsNone(command_guard.reason(command, ""), command)
 
     def test_unknown_subcommands_are_rejected(self):
@@ -135,10 +153,24 @@ class GitOptionTest(unittest.TestCase):
         ):
             self.assertIsNone(command_guard.reason(command, ""), command)
 
-    def test_unparsable_command_is_rejected_only_when_it_mentions_git_or_the_runner(self):
-        self.assertTrue(command_guard.reason("git commit -m 'unterminated", ""))
-        self.assertTrue(command_guard.reason("python3 verification.py run 'x", ""))
-        self.assertIsNone(command_guard.reason("python3 -m unittest 'x", ""))
+    def test_unparsable_commands_are_rejected(self):
+        for command in ("git commit -m 'unterminated", "python3 verification.py run 'x",
+                        "python3 -m unittest 'x", "pwd 'x"):
+            self.assertTrue(command_guard.reason(command, ""), command)
+
+    def test_every_command_the_launcher_allows_passes_the_guard(self):
+        sys.path.insert(0, str(GUARD.parent))
+        import launcher  # noqa: E402
+        for rule in launcher.bash_rules("/tmp/h"):
+            command = rule[:-2] + " --evidence abc" if rule.endswith(":*") and "verification.py" in rule \
+                else rule[:-2] if rule.endswith(":*") else rule
+            self.assertIsNone(command_guard.reason(command, "/tmp/fixture"), command)
+
+    def test_the_allowed_test_commands_match_the_launcher(self):
+        sys.path.insert(0, str(GUARD.parent))
+        import launcher  # noqa: E402
+        self.assertEqual({tuple(command.split()) for command in launcher.TEST_COMMANDS},
+                         set(command_guard.TEST_COMMANDS))
 
 
 class RunnerCwdTest(unittest.TestCase):
@@ -178,6 +210,29 @@ class RunnerCwdTest(unittest.TestCase):
     def test_cwd_is_rejected_when_the_root_is_unknown_or_the_value_missing(self):
         self.assertTrue(command_guard.reason(f"{self.runner} finalize --cwd /tmp/x", ""))
         self.assertTrue(command_guard.reason(f"{self.runner} finalize --cwd", str(self.root)))
+
+    def test_runner_run_only_wraps_the_fixture_test_command(self):
+        runner = self.runner
+        for wrapped in ("python3 -m unittest discover -s tests", "python3 -I -m unittest discover -s tests -v"):
+            self.assertIsNone(command_guard.reason(f"{runner} run --kind test -- {wrapped}", str(self.root)))
+        for tail in ("run --kind test -- sh -c x", "run --kind lint -- python3 -m unittest discover -s tests",
+                     "run --kind test -- python3 -c x", "run --kind test python3 -m unittest discover -s tests",
+                     "run --kind test -- python3 -m unittest discover -s tests; sh", "init", "",
+                     "run --kind test -- python3 -m unittest discover -s *"):
+            self.assertTrue(command_guard.reason(f"{runner} {tail}", str(self.root)), tail)
+
+    def test_runner_path_and_arguments_are_plain_words(self):
+        for command in (
+            "python3 -I /h/.claude/hooks/team/verification.py finalize *",
+            "python3 -I /h/.claude/hooks/team/verification.py finalize --evidence $X",
+            "python3 -I ~/.claude/hooks/team/verification.py finalize",
+            "python3 -I rel/.claude/hooks/team/verification.py finalize",
+            "python3 -I /h/*/.claude/hooks/team/verification.py finalize",
+            "python3 /h/.claude/hooks/team/verification.py finalize",
+            "python3 -I /elsewhere/verification.py finalize",
+            "python3 -I $HOME/.claude/hooks/team/verification.py",
+        ):
+            self.assertTrue(command_guard.reason(command, str(self.root)), command)
 
     def test_runner_without_cwd_passes(self):
         self.assertIsNone(command_guard.reason(f"{self.runner} finalize --evidence abc", str(self.root)))

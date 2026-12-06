@@ -308,9 +308,21 @@ default socket filter, with or without `enableWeakerNestedSandbox`.
 
 *Command guard.* `command_guard.py` is a `PreToolUse(Bash)` hook in the generated settings. An earlier
 version was a denylist of dangerous git options, parsed with `shlex.split`; a review found three ways
-past it, and the guard was rewritten:
+past it, and the guard was rewritten. Seven more review rounds each found another way to hide a git call
+from a guard that looked for `git` (a wrapper such as `env` or `command`, a keyword such as `if`, a
+redirection prefix, a `HOME=` assignment), so the guard no longer looks for anything:
 
-- **Allowlist, not denylist.** The token after `git` must be a known subcommand (so `-c`, `-C`,
+- **Whole-command allowlist.** Every segment of a command (split at `;`, `&&`, `||`, `|`, `&`, `(`, `)`,
+  redirections and newlines) must begin with one of the commands the launcher allows: `git` (below),
+  `pwd` with no arguments, the fixture's test command (`python3 [-I] -m unittest discover -s tests [-v]`,
+  kept equal to the launcher's list by a test), or `python3 -I <home>/.claude/hooks/team/verification.py`
+  with `run --kind test -- <test command>` or `finalize`. Any other first word is refused, so `env`,
+  `command`, `time`, `xargs`, `sudo`, `if`, `while`, `eval`, `exec`, `nohup`, `sh -c`, `FOO=1 git ...`,
+  `echo`, `ls` and redirection targets are refused without being on a list, and there is no list of
+  wrappers or keywords to keep complete. `$HOME` is only meaningful inside the runner path, and an
+  assignment cannot occur at a command position, so `HOME=` cannot redirect that path. The rest of this
+  section is about making the guard and bash read the same words.
+- **Allowlist, not denylist, for git.** The token after `git` must be a known subcommand (so `-c`, `-C`,
   `--git-dir` and every other global option are refused), and each later option must be listed for that
   subcommand exactly. Git accepts abbreviated long options (`--out` is `--output`), so a denylist can
   never be complete; the allowlist refuses the abbreviation because it is not listed. Subcommands not
@@ -340,9 +352,9 @@ past it, and the guard was rewritten:
 - **Words the shell builds that shlex does not see as `git`.** `g$'it'` (ANSI-C quoting), `$'\x67it'`,
   `a=gi; b=t; $a$b diff --output=/x` and `/usr/bin/gi[t]` all run git, and none of them contains `git` as
   the parser reads it, so the guard would not have checked them. In every command, with or without the
-  word `git`, any `$` other than `$HOME` (the evidence-runner path) and any backtick is refused, and the
-  command word, also after wrappers such as `env` or `command`, cannot contain `*?[{`. A commit message
-  therefore cannot contain `$`.
+  word `git`, any `$` other than `$HOME` (the evidence-runner path) and any backtick is refused, and a
+  glob-spelled command word such as `/usr/bin/gi[t]` is not `git` to the allowlist, so it is refused. A
+  commit message therefore cannot contain `$`.
 - **`--cwd` must be a plain absolute path inside the fixture.** `$HOME`, `~`, `$(...)`, backticks and
   relative paths are refused instead of being expanded by the hook (the shell expands them differently);
   argparse's abbreviations (`--c`, `--cw`) and `--cwd=<path>` are checked too. The runner itself still
