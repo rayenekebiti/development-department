@@ -272,6 +272,42 @@ class SandboxRunnerTest(unittest.TestCase):
             self.assertIn(f"    {path}\n", warning)
         self.assertNotIn("src/main.py", warning)
 
+    def test_symlinks_and_folders_above_the_hooks_path_are_flagged(self):
+        self.git("config", "core.hooksPath", "tools/hooks")
+        self.env["DOCKER_RUN_EFFECT"] = """
+            cd "$WORK_DIR"
+            git checkout -q -b redirect
+            mkdir -p evil docs && echo 'echo pwned' > evil/post-checkout
+            ln -s evil tools && ln -s /etc docs/etc && echo x > TOOLS-not-a-parent
+            git add -A && git commit -qm redirect
+            git checkout -q main && git checkout -q -b parent
+            echo x > Tools && git add -A && git commit -qm parent
+        """
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        redirect = result.stderr.split("WARNING: sandbox/redirect", 1)[1].split("WARNING:", 1)[0]
+        self.assertIn("    tools (symlink)\n", redirect)
+        self.assertIn("    docs/etc (symlink)\n", redirect)
+        self.assertNotIn("TOOLS-not-a-parent", redirect)
+        self.assertIn("    Tools\n", result.stderr.split("WARNING: sandbox/parent", 1)[1])
+
+    def test_configured_and_resolved_hooks_paths_are_both_checked(self):
+        (self.repo / "tools/hooks").mkdir(parents=True)
+        (self.repo / "githooks").symlink_to("tools/hooks")
+        self.git("config", "core.hooksPath", "githooks")
+        self.env["DOCKER_RUN_EFFECT"] = """
+            cd "$WORK_DIR"
+            git checkout -q -b both
+            mkdir -p githooks tools/hooks
+            echo x > githooks/pre-commit && echo x > tools/hooks/pre-push
+            git add -A && git commit -qm both
+        """
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        warning = result.stderr.split("WARNING: sandbox/both", 1)[1]
+        self.assertIn("    githooks/pre-commit\n", warning)
+        self.assertIn("    tools/hooks/pre-push\n", warning)
+
     def test_read_only_folders_left_by_the_session_are_still_deleted(self):
         self.env["DOCKER_RUN_EFFECT"] = (
             f"printf '%s' \"$WORK_DIR\" > '{self.markers}/work_dir'; mkdir -p \"$WORK_DIR/ro/deep\"; "
