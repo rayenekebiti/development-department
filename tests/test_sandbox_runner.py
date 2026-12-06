@@ -20,7 +20,8 @@ class SandboxRunnerTest(unittest.TestCase):
         self.bin.mkdir()
         self.log = self.base / "docker.log"
         docker = self.bin / "docker"
-        docker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\nexit 0\n')
+        docker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\n'
+                          'case "$*" in *"run --rm agent"*) eval "${DOCKER_RUN_EFFECT:-:}" ;; esac\nexit 0\n')
         docker.chmod(0o755)
         self.env = os.environ.copy()
         self.env.update({
@@ -74,6 +75,23 @@ class SandboxRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("repository root", result.stderr)
         self.assertNotIn("run --rm agent", self.log.read_text())
+
+    def test_clean_session_prints_no_git_warning(self):
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("WARNING", result.stderr)
+        self.assertFalse(self.project_lock().exists())
+
+    def test_planted_git_hook_and_config_are_reported(self):
+        self.env["DOCKER_RUN_EFFECT"] = (
+            f"printf '#!/bin/sh\\n' > '{self.repo}/.git/hooks/post-checkout'; "
+            f"git -C '{self.repo}' config core.fsmonitor 'sh -c planted'")
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("changed git hooks or git config", result.stderr)
+        self.assertIn("post-checkout", result.stderr)
+        self.assertIn("fsmonitor", result.stderr)
+        self.assertFalse(self.project_lock().exists())
 
 
 if __name__ == "__main__":

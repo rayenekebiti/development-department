@@ -268,6 +268,22 @@ class TeamLoopTest(RepositoryCase):
             self.assertIn("auto-continue 1/1", self.stop("STATUS: IN PROGRESS - next: one"))
             self.assertIn("paused after 1", self.stop("STATUS: IN PROGRESS - next: two"))
 
+    def test_rejected_verified_claim_while_paused_says_why(self):
+        with mock.patch.object(team_loop, "MAX", 0):
+            self.stop("STATUS: IN PROGRESS - next: one")
+        output = self.stop("Everything passed\nSTATUS: VERIFIED")
+        self.assertIn("Team loop is paused", output)
+        self.assertIn("Completion rejected", output)
+        self.assertIn("exactly one FINALIZED id", output)
+
+    def test_time_budget_pause_keeps_the_turn_count(self):
+        self.stop("STATUS: IN PROGRESS - next: one")
+        with mock.patch.object(team_loop, "MAX_MINUTES", -1):
+            self.assertIn("minutes of automatic work", self.stop("STATUS: IN PROGRESS - next: two"))
+        state = team_loop.load("session")
+        self.assertTrue(state["paused"])
+        self.assertEqual(state["count"], 2)
+
     def test_corrupt_state_pauses_instead_of_resetting_budget(self):
         self.loop.mkdir(parents=True)
         (self.loop / "session.json").write_text("not json")
@@ -308,6 +324,36 @@ class TeamLoopTest(RepositoryCase):
         self.assertEqual(state["count"], 2)
         team_loop.clear("contended")
         self.assertEqual(team_loop.load("contended")["count"], 0)
+
+
+
+class InstalledInvocation(unittest.TestCase):
+    """Run the hooks exactly as settings do: `python3 -I <file>`, outside the hooks directory."""
+
+    def run_hook(self, *args, event=None):
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home, TEAM_LOOP_STATE_DIR=os.path.join(home, "loop"))
+            return subprocess.run(
+                [sys.executable, "-I", *args], input=json.dumps(event or {}), cwd=home, env=env,
+                capture_output=True, text=True, timeout=30,
+            )
+
+    def test_hooks_import_their_sibling_module_under_isolated_mode(self):
+        for args in (["evidence_gate.py"], ["team_loop.py", "stop"], ["team_loop.py", "reset"]):
+            with self.subTest(hook=args):
+                result = self.run_hook(str(ROOT / "hooks" / args[0]), *args[1:])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("ModuleNotFoundError", result.stderr)
+
+    def test_gate_blocks_missing_evidence_when_installed(self):
+        result = self.run_hook(str(ROOT / "hooks" / "evidence_gate.py"),
+                               event={"agent_type": "feature-builder", "last_assistant_message": "done"})
+        self.assertEqual(json.loads(result.stdout)["decision"], "block")
+
+    def test_unsupported_verified_claim_is_rejected_when_installed(self):
+        result = self.run_hook(str(ROOT / "hooks" / "team_loop.py"), "stop",
+                               event={"session_id": "s", "last_assistant_message": "STATUS: VERIFIED"})
+        self.assertEqual(json.loads(result.stdout)["decision"], "block")
 
 
 if __name__ == "__main__":
