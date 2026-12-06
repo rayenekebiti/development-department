@@ -56,6 +56,23 @@ class GitOptionTest(unittest.TestCase):
         ):
             self.assertDenied(command)
 
+    def test_line_continuations_and_control_characters_are_rejected(self):
+        # bash joins `\<newline>` before parsing, so `--out\<newline>put` is `--output`; shlex does not
+        for command in (
+            "git diff --out\\\nput=/tmp/x", "g\\\nit diff --output=/tmp/x", "git diff \\\n--output=/tmp/x",
+            "git diff --out\\\r\nput=/tmp/x", "git diff\r--stat", "git diff\x0b--output=/tmp/x",
+            "git diff\x00--stat", "python3 -m unittest discover -s tests\\\n -v",
+        ):
+            self.assertDenied(command)
+
+    def test_globs_that_could_expand_into_an_option_are_rejected(self):
+        # the agent can create a file named `--output=/tmp/x`; `*` or `[-]-output=...` would then pass it on
+        for command in (
+            "git diff *", "git add *", "git diff -- *", "git diff [-]-output=/tmp/x", "git diff --out*",
+            "git diff ?-output=/tmp/x", "git commit -m * ", 'git commit -m "why?"', "git log --format=*",
+        ):
+            self.assertDenied(command)
+
     def test_unknown_subcommands_are_rejected(self):
         for command in (
             "git reset HEAD~1", "git config core.pager sh", "git difftool", "git fetch", "git push",
@@ -105,7 +122,8 @@ class RunnerCwdTest(unittest.TestCase):
 
     def test_cwd_must_be_a_plain_absolute_path(self):
         # the shell would expand these before the runner sees them, so the hook cannot tell where they point
-        for value in ("$HOME", "${HOME}", "~", "~/x", "relative", ".", "$(pwd)", "`pwd`", str(self.root) + "/$X"):
+        for value in ("$HOME", "${HOME}", "~", "~/x", "relative", ".", "$(pwd)", "`pwd`", str(self.root) + "/$X",
+                      str(self.root) + "/*", str(self.root.parent) + "/[f]ixture", str(self.root) + "/w?"):
             command = f"{self.runner} finalize --cwd {value}"
             self.assertTrue(command_guard.reason(command, str(self.root)), command)
 
