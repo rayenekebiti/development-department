@@ -64,8 +64,32 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   echo "Wait for it to exit; remove the lock directory only if no launcher is active." >&2
   exit 2
 fi
+# The checkout's .git is mounted read-write so agents can commit. Git hooks and config written there
+# would run on the host at the next git command, so fingerprint them and warn about any change.
+git_exec_surface() {
+  {
+    find "$PROJECT_DIR/.git/hooks" -type f -exec cksum {} + 2>/dev/null || true
+    for c in "$PROJECT_DIR/.git/config" "$PROJECT_DIR/.git/config.worktree" "$PROJECT_DIR"/.git/worktrees/*/config.worktree; do
+      if [ -f "$c" ]; then cksum "$c"; fi
+    done
+  } | LC_ALL=C sort
+}
+git_surface_check() {
+  [ -f "$LOCK_DIR/git-surface" ] || return 0
+  if ! git_exec_surface | cmp -s - "$LOCK_DIR/git-surface"; then
+    {
+      echo "WARNING: the session changed git hooks or git config in $PROJECT_DIR/.git."
+      echo "These run on your machine at the next git command. Review before using git there:"
+      git_exec_surface | diff "$LOCK_DIR/git-surface" - || true
+      diff "$LOCK_DIR/config.before" "$PROJECT_DIR/.git/config" || true
+    } >&2
+  fi
+  rm -f "$LOCK_DIR/git-surface" "$LOCK_DIR/config.before"
+}
+
 cleanup() {
   status=$?
+  git_surface_check
   if [ "$CLEANUP" = 1 ]; then
     if ! "${COMPOSE[@]}" down --volumes --remove-orphans; then status=1; fi
   else
@@ -76,6 +100,8 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+git_exec_surface > "$LOCK_DIR/git-surface"
+cp "$PROJECT_DIR/.git/config" "$LOCK_DIR/config.before"
 
 if [ "$BUILD" = 1 ]; then
   "${COMPOSE[@]}" build agent
