@@ -6,12 +6,18 @@ directory shows first-run onboarding and login screens before any session exists
 ran. This launcher uses print mode instead: no onboarding or trust screens, and hook state is isolated
 with the variables the hooks already honor.
 
-The run gets a throwaway HOME holding only this checkout's hooks, a minimal allowlisted environment,
-permission rules that deny the file tools access to the real HOME, and no file-edit rule beyond what
-acceptEdits allows in the working directory. It authenticates with a long-lived token
-from the environment (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, or ANTHROPIC_API_KEY). The
-operator's OAuth login file is never read or copied: a copied refresh token can rotate underneath the
-real session. Without a token variable the launcher stops before starting the CLI.
+Isolation, in layers. The boundary is Claude Code's Bash sandbox (bubblewrap), enabled fail closed in
+the generated settings: test code and every other command run with the real HOME and the user runtime
+directory unreadable, writes only to the fixture and the hook state, and no network. If the sandbox
+cannot start, Bash does not run. Under it: a throwaway HOME holding only this checkout's hooks and a
+minimal allowlisted environment (these change $HOME and what is inherited; they are not a boundary), an
+exact-command Bash allowlist, deny rules for the file tools (Read/Edit cover Grep/Glob/Write; they do
+not cover Bash), a PreToolUse guard (command_guard.py) that rejects git options which write files or
+run programs and `--cwd` outside the fixture, and no file-edit rule beyond what acceptEdits allows in
+the working directory. It authenticates with a long-lived token from the environment
+(CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, or ANTHROPIC_API_KEY). The operator's OAuth login
+file is never read or copied: a copied refresh token can rotate underneath the real session. Without a
+token variable the launcher stops before starting the CLI.
 
 Only fixed categories, identifiers, counts and hashes are persisted. Model output, prompts, tool
 input/output and stderr text are inspected in memory and discarded.
@@ -72,6 +78,8 @@ TEST_COMMAND = "python3 -m unittest discover -s tests -v"
 TEST_COMMANDS = (TEST_COMMAND, "python3 -m unittest discover -s tests",
                  "python3 -I -m unittest discover -s tests -v", "python3 -I -m unittest discover -s tests")
 EVIDENCE_RUNNER = 'python3 -I "$HOME"/.claude/hooks/team/verification.py'
+# Prefix rules accept any later option; command_guard.py rejects the dangerous ones (--output, -c,
+# --ext-diff, --no-index, -C, --git-dir, ...) and the Bash sandbox blocks writes outside the fixture.
 GIT_RULES = (
     "git status:*", "git diff:*", "git show:*", "git log:*", "git ls-files:*", "git rev-parse:*",
     "git merge-base:*", "git branch:*", "git checkout:*", "git switch:*", "git add:*", "git commit:*",
@@ -251,7 +259,32 @@ def observer_settings():
     hooks = {event: [probe] for event in PROBE_EVENTS}
     for event, groups in snippet["hooks"].items():
         hooks.setdefault(event, []).extend(groups)
+    guard = {"matcher": "Bash", "hooks": [{"type": "command", "timeout": 10,
+                                           "command": "python3 -I " + shlex.quote(str(DISCOVERY / "command_guard.py"))}]}
+    hooks.setdefault("PreToolUse", []).append(guard)
     return {"worktree": snippet["worktree"], "hooks": hooks}
+
+
+SANDBOX_PLACEHOLDERS = (".bash_profile", ".bashrc", ".gitconfig", ".gitmodules", ".idea", ".mcp.json",
+                        ".profile", ".ripgreprc", ".vscode", ".zprofile", ".zshrc")
+
+
+def runtime_dir():
+    return Path(f"/run/user/{os.getuid()}")
+
+
+def sandbox_settings(home, state):
+    """Claude Code's Bash sandbox (bubblewrap on Linux) as the filesystem boundary for test code and any
+    command the agents run. Fail closed: if the sandbox cannot start, Bash does not run unsandboxed.
+    The real HOME and the user runtime directory (keyring, D-Bus, agent sockets) are unreadable; writes
+    go only to the working directory and the hook state; the network is cut. allowAllUnixSockets is set
+    because bubblewrap's seccomp step fails on this kernel's default socket filter (checked live)."""
+    return {
+        "enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": False,
+        "allowUnsandboxedCommands": False,
+        "network": {"allowAllUnixSockets": True},
+        "filesystem": {"denyRead": [str(home), str(runtime_dir())], "allowWrite": [str(state)]},
+    }
 
 
 def real_home():
@@ -313,6 +346,10 @@ def prepare_fixture(path):
     git("config", "commit.gpgsign", "false", cwd=path)
     git("add", "-A", cwd=path)
     git("commit", "-q", "-m", "fixture baseline", cwd=path)
+    # The Bash sandbox drops empty placeholder files for the paths it protects into the working
+    # directory; keep them out of the agents' `git add -A`.
+    with open(path / ".git" / "info" / "exclude", "a") as exclude:
+        exclude.write("\n".join(SANDBOX_PLACEHOLDERS) + "\n")
     return git("rev-parse", "HEAD", cwd=path)
 
 
@@ -362,7 +399,6 @@ def main():
     settings = observer_settings()
     settings_path = run_dir / "observer-settings.json"
     settings_text = json.dumps(settings, indent=2, sort_keys=True) + "\n"
-    settings_path.write_text(settings_text)
     status = {
         "run_id": run_id, "workflow_id": WORKFLOW_ID, "fixture_id": FIXTURE_ID,
         "started_at": started, "stages": ["launcher_started"], "outcome": "running",
@@ -382,16 +418,20 @@ def main():
             "permission_prompts": "none", "max_budget_usd_per_invocation": BUDGET_USD,
             "allowed_tools": allowed_tools("<throwaway HOME>").split(","),
             "denied_tools": ["Read(<real HOME>/**)", "Edit(<real HOME>/**)"],
+            "command_guard_sha256": sha256_file(DISCOVERY / "command_guard.py"),
+            "bash_sandbox": sandbox_settings("<real HOME>", "<hook state>"),
         },
         "environment": {
             "os": platform.system(), "kernel": platform.release(), "python": platform.python_version(),
             "claude": version([claude, "--version"]), "git": version(["git", "--version"]),
-            "home_isolation": ("throwaway HOME holding only the repository hooks; allowlisted environment "
-                               "with XDG paths inside it; file tools denied the real HOME; token "
-                               "authentication from the environment, real login never read or copied; "
-                               "hook state in TEAM_LOOP_STATE_DIR and CLAUDE_TEAM_EVIDENCE_DIR"),
+            "home_isolation": ("throwaway HOME holding only the repository hooks, allowlisted environment, "
+                               "token authentication (real login never read or copied): these change $HOME "
+                               "and what is inherited, they are not a filesystem boundary. The boundary is "
+                               "the Claude Code Bash sandbox (bubblewrap, fail closed): the real HOME and "
+                               "the user runtime directory are unreadable, writes go only to the fixture "
+                               "and the hook state, no network. Read/Edit deny rules cover the file tools only"),
             "auth_variables_present": [name for name in AUTH_VARIABLES if os.environ.get(name)],
-            "container_sandbox": "not used",
+            "container_sandbox": "not used (no Docker); Bash sandbox with failIfUnavailable instead",
         },
         "invocations": [],
     }
@@ -419,9 +459,9 @@ def main():
                     "The run uses a throwaway HOME and never reads or copies the operator's login.")
     fixture_parent = Path(os.environ.get("CLAUDE_DISCOVERY_FIXTURE_PARENT") or tempfile.mkdtemp(
         prefix="development-department-observer-"))
-    if within(fixture_parent, home):
+    if within(fixture_parent, home) or within(fixture_parent, runtime_dir()):
         return stop("fixture_parent_inside_home", "CONFIGURATION",
-                    "The fixture must live outside HOME: the run's file tools are denied the real HOME.")
+                    "The fixture must live outside HOME and the user runtime directory: the run is denied both.")
     fixture_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(fixture_parent, 0o700)
     fixture = fixture_parent / run_id
@@ -443,12 +483,20 @@ def main():
     state.mkdir(mode=0o700)
     throwaway_home = prepare_home(fixture_parent / (run_id + "-home"))
     status["fixture"]["home_path"] = str(throwaway_home)
+    # A per-run temp dir: the shared /tmp/claude-<uid> stays writable from the sandbox otherwise.
+    tmp = fixture_parent / (run_id + "-tmp")
+    tmp.mkdir(mode=0o700)
+    # The sandbox needs the hook state path, so the settings file is written here, not earlier.
+    settings["sandbox"] = sandbox_settings(home, state)
+    settings_path.write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n")
     # Built from an allowlist: a launcher started inside another Claude Code session would otherwise
     # pass on that host's session variables, and any shell passes agent sockets and XDG paths.
     env = launch_env(os.environ, throwaway_home, {
         "CLAUDE_DISCOVERY_TRACE": str(trace),
         "TEAM_LOOP_STATE_DIR": str(state / "team-loop"),
         "CLAUDE_TEAM_EVIDENCE_DIR": str(state / "verification"),
+        "OBSERVER_FIXTURE_ROOT": str(fixture),
+        "CLAUDE_CODE_TMPDIR": str(tmp), "TMPDIR": str(tmp),
     })
     status["environment"]["passed_variable_names"] = sorted(env)
     status["environment"]["inherited_variables_dropped"] = len(set(os.environ) - set(env))
