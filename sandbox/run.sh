@@ -66,32 +66,67 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 # The checkout's .git is mounted read-write so agents can commit. Git hooks and config written there
 # would run on the host at the next git command, so fingerprint them and warn about any change.
-# Symlinks are recorded by target (never followed), and a replaced or symlinked .git or hooks
-# directory changes the fingerprint too.
+# Covered: .git itself, hooks (content, executable bit, symlink targets and the content they point
+# at), config with its includes, a core.hooksPath directory (even inside the checkout), and the
+# same files for submodules under .git/modules.
 git_entry() {
-  if [ -L "$1" ]; then printf 'link %s -> %s\n' "$1" "$(readlink "$1")"
-  elif [ -f "$1" ]; then printf 'file %s %s\n' "$1" "$(cksum < "$1")"
+  local mode=-
+  if [ -x "$1" ]; then mode=x; fi
+  if [ -L "$1" ]; then
+    printf 'link %s -> %s %s %s\n' "$1" "$(readlink "$1")" "$mode" \
+      "$(if [ -f "$1" ]; then cksum < "$1"; else echo none; fi)"
+  elif [ -f "$1" ]; then printf 'file %s %s %s\n' "$1" "$mode" "$(cksum < "$1")"
   elif [ -d "$1" ]; then printf 'dir %s\n' "$1"
   elif [ -e "$1" ]; then printf 'other %s\n' "$1"
+  fi
+}
+git_tree() {
+  local p
+  git_entry "$1"
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    find "$1" -mindepth 1 -print 2>/dev/null | while IFS= read -r p; do git_entry "$p"; done
+  fi
+}
+bounded() {  # A planted FIFO in an include must not hang the launcher.
+  if command -v timeout >/dev/null 2>&1; then timeout 10 "$@"; else "$@"; fi
+}
+git_config_surface() {  # $1: a git config file
+  local hooks_path
+  git_entry "$1"
+  [ -f "$1" ] || return 0
+  # Reading with --file runs no hooks or fsmonitor; --includes folds in included files.
+  printf 'effective %s %s\n' "$1" "$(bounded git config --file "$1" --includes --list 2>&1 | cksum)"
+  hooks_path="$(bounded git config --file "$1" --get core.hooksPath 2>/dev/null || true)"
+  if [ -n "$hooks_path" ]; then
+    case "$hooks_path" in
+      "~"/*) hooks_path="$HOME/${hooks_path#\~/}" ;;
+      /*) ;;
+      *) hooks_path="$PROJECT_DIR/$hooks_path" ;;
+    esac
+    git_tree "$hooks_path"
   fi
 }
 git_exec_surface() {
   local g="$PROJECT_DIR/.git" p
   {
     git_entry "$g"
-    git_entry "$g/hooks"
-    if [ -d "$g/hooks" ] && [ ! -L "$g/hooks" ]; then
-      find "$g/hooks" -mindepth 1 -print 2>/dev/null | while IFS= read -r p; do git_entry "$p"; done
-    fi
-    for p in "$g/config" "$g/config.worktree" "$g/commondir" "$g/info/attributes" \
-             "$g"/worktrees/*/config.worktree; do
+    git_tree "$g/hooks"
+    git_config_surface "$g/config"
+    for p in "$g/config.worktree" "$g/commondir" "$g/info/attributes" "$g"/worktrees/*/config.worktree; do
       git_entry "$p"
     done
+    if [ -d "$g/modules" ] && [ ! -L "$g/modules" ]; then
+      find "$g/modules" \( -name config -o -name config.worktree -o -name commondir \) -type f -print 2>/dev/null |
+        while IFS= read -r p; do git_config_surface "$p"; done
+      find "$g/modules" -type d -name hooks -print 2>/dev/null | while IFS= read -r p; do git_tree "$p"; done
+    else
+      git_entry "$g/modules"
+    fi
   } | LC_ALL=C sort
 }
-# Paths, link targets and config values are written by the session: strip control characters
-# so they cannot rewrite the terminal or hide the warning.
-printable() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
+# Paths, link targets and config values are written by the session: keep only printable ASCII,
+# tab and newline, so nothing can rewrite the terminal or hide the warning.
+printable() { LC_ALL=C tr -cd '\011\012\040-\176'; }
 git_surface_check() {
   [ -f "$LOCK_DIR/git-surface" ] || return 0
   local changed=0
