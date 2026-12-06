@@ -73,6 +73,31 @@ class GitOptionTest(unittest.TestCase):
         ):
             self.assertDenied(command)
 
+    def test_comments_that_hide_a_command_from_the_parser_are_rejected(self):
+        # bash: two commands, the quotes sit inside comments. shlex without comments: one quoted word.
+        for command in (
+            "git status #'\ngit diff --output=/tmp/x #'",
+            "echo #'\ng\"\"it diff --output=/tmp/x #'",
+            "git status # comment", "git status;# x", "(# x\ngit status)", "git diff #\"\ngit diff --output=/x #\"",
+        ):
+            self.assertDenied(command)
+        # a # inside a word is not a comment, and quoted hashes next to a quote character are fine
+        for command in ("git show HEAD#1", 'git commit -m "#1 fix"', "git diff a#b"):
+            self.assertIsNone(command_guard.reason(command, ""), command)
+
+    def test_extended_globs_and_process_substitution_are_rejected(self):
+        for command in (
+            "git diff @(--output=/tmp/x)", "git diff +(--output=/tmp/x)", "git diff !(a)", "git diff *(a)",
+            "git diff ?(a)", "git diff --@(output)=/tmp/x", "git diff <(echo a)", "git diff >(cat)",
+            "git diff =(echo a)", 'git commit -m "fix(x)"',
+        ):
+            self.assertDenied(command)
+
+    def test_subshell_grouping_is_still_allowed(self):
+        for command in ("(git status)", "echo a&&(git status)", "git status;(git diff --stat)",
+                        "git status | (cat)"):
+            self.assertIsNone(command_guard.reason(command, ""), command)
+
     def test_unknown_subcommands_are_rejected(self):
         for command in (
             "git reset HEAD~1", "git config core.pager sh", "git difftool", "git fetch", "git push",
