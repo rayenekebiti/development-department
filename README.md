@@ -101,8 +101,8 @@ fetch fails, the clone is kept only as a `.tar` archive under `~/.cache/developm
 Review `sandbox/*` with `git log -p` or `git diff` before checking a branch out or merging it. The
 launcher warns when a branch changes files that can run on checkout, on `cd` or on commit: any dotfile
 or dot folder (`.gitattributes`, `.gitmodules`, `.husky/`, direnv and editor config, hook-manager rc
-files), `package.json`, `lefthook*`, `lint-staged.config.*`, and your in-tree hooks directory as git
-resolves it. Check those with `git diff`, because checking the branch out can be enough to run them. The
+files), `package.json`, `lefthook*`, `lint-staged.config.*`, any symlink or submodule, and your in-tree
+hooks directory (as configured and as resolved) or any folder above it. Check those with `git diff`, because checking the branch out can be enough to run them. The
 list is a review aid, not a guarantee: review every branch before checking it out. In the session, `host/*` are your branches as of its start and `origin` is your real upstream.
 
 The launcher builds a local image, mounts only the session clone at `/work`, uses a dedicated container home

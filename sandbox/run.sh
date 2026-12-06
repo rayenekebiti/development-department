@@ -75,38 +75,64 @@ printable() { LC_ALL=C tr -cd '\011\012\040-\176'; }
 
 # Files that can run on checkout, on cd, or on commit: anything under a dot-named file or folder
 # (.gitattributes filters, .gitmodules, .husky/, .githooks/, .envrc, .vscode/, hook-manager rc files),
-# hook-manager configs without a dot (package.json, lefthook*, lint-staged.config.*), and the checkout's
-# in-tree hooks directory as git resolves it. Matching is case-insensitive. This is a review aid, not a
-# boundary: the operator is told to inspect every branch with git diff before checking it out.
+# hook-manager configs without a dot (package.json, lefthook*, lint-staged.config.*), the checkout's
+# in-tree hooks directory (as configured and as resolved) together with every folder above it, and any
+# symlink or submodule. Matching is case-insensitive. This is a review aid, not a boundary: the
+# operator is told to inspect every branch with git diff before checking it out.
 lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
-HOOKS_REL=""
-if hooks_abs="$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)"; then
-  if [ -d "$hooks_abs" ]; then hooks_abs="$(cd "$hooks_abs" && pwd -P)"; fi
-  case "$hooks_abs" in
+HOOKS_REL=()
+add_hooks_rel() {
+  case "$1" in
     "$PROJECT_DIR"/.git|"$PROJECT_DIR"/.git/*) ;;
-    "$PROJECT_DIR"/*) HOOKS_REL="$(lower "${hooks_abs#"$PROJECT_DIR"/}")" ;;
+    "$PROJECT_DIR"/*) HOOKS_REL+=("$(lower "${1#"$PROJECT_DIR"/}")") ;;
   esac
+}
+lexical_abs() {  # Absolute path with "." and ".." applied, following no symlinks.
+  local in="$1" out="" part parts
+  case "$in" in /*) ;; *) in="$PROJECT_DIR/$in" ;; esac
+  IFS=/ read -r -a parts <<<"$in"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    case "$part" in ''|.) ;; ..) out="${out%/*}" ;; *) out="$out/$part" ;; esac
+  done
+  printf '%s\n' "${out:-/}"
+}
+# Plain --git-path gives the configured path (~ expanded, relative to the root); with
+# --path-format=absolute git also resolves symlinks. A branch can redirect either one.
+if hooks_cfg="$(git -C "$PROJECT_DIR" rev-parse --git-path hooks 2>/dev/null)"; then
+  add_hooks_rel "$(lexical_abs "$hooks_cfg")"
+fi
+if hooks_abs="$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)"; then
+  add_hooks_rel "$(lexical_abs "$hooks_abs")"
 fi
 risky_path() {
-  local p
+  local p h
   p="$(lower "$1")"
   case "/$p" in */.*) return 0 ;; esac
   case "${p##*/}" in package.json|lefthook*|lint-staged.config.*) return 0 ;; esac
-  if [ -n "$HOOKS_REL" ]; then
-    case "$p" in "$HOOKS_REL"/*) return 0 ;; esac
-  fi
+  for h in ${HOOKS_REL[@]+"${HOOKS_REL[@]}"}; do
+    # The hooks folder, any folder above it (a symlink there redirects it), or anything inside it.
+    case "$h/" in "$p"/*) return 0 ;; esac
+    case "$p" in "$h"/*) return 0 ;; esac
+  done
   return 1
 }
 flag_risky_branches() {  # $1: refs before the fetch, $2: refs after
-  local obj ref path risky
+  local obj ref meta path risky
   printf '%s\n' "$2" | while read -r obj ref; do
     [ -n "$ref" ] || continue
     # Branches this session did not change were already reported by an earlier run.
     if printf '%s\n' "$1" | grep -qxF "$obj $ref"; then continue; fi
-    risky="$(git -C "$PROJECT_DIR" diff --name-only --no-ext-diff --no-textconv -z "$BASE" "$ref" -- |
-      while IFS= read -r -d '' path; do if risky_path "$path"; then printf '    %s\n' "$path"; fi; done)"
+    # --raw -z prints ":oldmode newmode oldsha newsha status" NUL path NUL for every changed path.
+    risky="$(git -C "$PROJECT_DIR" diff --raw -z --no-renames --no-ext-diff --no-textconv "$BASE" "$ref" -- |
+      while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+        case "$meta" in
+          :120000\ *|:??????\ 120000\ *) printf '    %s (symlink)\n' "$path" ;;
+          :160000\ *|:??????\ 160000\ *) printf '    %s (submodule)\n' "$path" ;;
+          *) if risky_path "$path"; then printf '    %s\n' "$path"; fi ;;
+        esac
+      done)"
     if [ -n "$risky" ]; then
-      printf 'WARNING: %s changes dotfiles, hook-manager config or hook files, which can run on checkout, cd or commit:\n' \
+      printf 'WARNING: %s changes dotfiles, hook-manager config, hook files or symlinks, which can run on checkout, cd or commit:\n' \
         "${ref#refs/remotes/}"
       printf '%s\n' "$risky"
       printf '  Review them with: git diff %s %s -- <path>   (do not check the branch out first)\n' \
