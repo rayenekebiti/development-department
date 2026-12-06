@@ -83,15 +83,22 @@ Then:
 
 Hooks are guardrails, not a security boundary. For work on untrusted or important repositories, run the
 whole Claude Code process in the supplied Docker environment instead of relying on command regular
-expressions. You need Docker with the Compose plugin. Start from a **separate full clone**, not a linked
-worktree (a linked worktree's `.git` file points to metadata outside its mount):
+expressions. You need Docker with the Compose plugin.
 
 ```bash
-git clone https://github.com/you/project.git /path/to/project
 ./sandbox/run.sh --project /path/to/project
 ```
 
-The launcher builds a local image, mounts only that checkout at `/work`, uses a dedicated container home
+The container never sees your checkout. Each run gets a fresh clone of its current `HEAD` (uncommitted
+and untracked files are not copied), so nothing the session writes - git hooks, config, filters - can run
+on your machine through your checkout's `.git`. When the session ends, its branches are fetched back
+into your checkout as `sandbox/<branch>` with `fetch.fsckObjects` on; fetching runs none of the clone's
+hooks or config. Review and merge them like any other branch. The clone, including uncommitted files,
+stays under `~/.cache/development-department/clones/`: read files there with normal tools, but do not
+run git inside it, because its hooks and config are untrusted. In the clone, `host/*` are your branches
+as of the start of the session and `origin` is your real upstream.
+
+The launcher builds a local image, mounts only the session clone at `/work`, uses a dedicated container home
 for Claude credentials, and passes no host API key or credential directory. The root filesystem is
 read-only, capabilities are dropped, `no-new-privileges` is set, and the Docker socket is not mounted.
 The agent sits on an internal-only network. Its only outbound route is a Squid proxy with the domain
@@ -101,10 +108,11 @@ own strict Bash sandbox is also enabled, with unsandboxed retries and fail-open 
 On the first run, sign in inside the container. The dedicated Docker volume retains that login for this
 project, not your host `~/.claude`. `CLAUDE_CODE_VERSION=<version> ./sandbox/run.sh ...` pins the CLI at
 image build time; pin the Squid image by digest for a production deployment. Use a clean checkout with
-test credentials only: mounting a project necessarily gives the agent access to files in that project.
+test credentials only: the clone necessarily gives the agent every committed file in that project.
 Review `sandbox/` before use and test your distribution's Docker/user-namespace policy. The launcher
 serializes sessions for the same checkout, stops the proxy and removes containers/networks on exit. To
-also remove the dedicated login volume, run `./sandbox/run.sh --project /path/to/project --cleanup`.
+also remove the dedicated login volume and this project's session clones (after fetching back the last
+session's branches), run `./sandbox/run.sh --project /path/to/project --cleanup`.
 
 ### Optional: code graph (CodeGraph)
 
