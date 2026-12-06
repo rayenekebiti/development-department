@@ -83,15 +83,29 @@ Then:
 
 Hooks are guardrails, not a security boundary. For work on untrusted or important repositories, run the
 whole Claude Code process in the supplied Docker environment instead of relying on command regular
-expressions. You need Docker with the Compose plugin. Start from a **separate full clone**, not a linked
-worktree (a linked worktree's `.git` file points to metadata outside its mount):
+expressions. You need Docker with the Compose plugin.
 
 ```bash
-git clone https://github.com/you/project.git /path/to/project
 ./sandbox/run.sh --project /path/to/project
 ```
 
-The launcher builds a local image, mounts only that checkout at `/work`, uses a dedicated container home
+The container never sees your checkout. Each run gets a fresh clone of its current `HEAD` (uncommitted
+and untracked files are not copied), so nothing the session writes - git hooks, config, filters - can run
+on your machine through your checkout's `.git`. When Claude exits, the container saves any uncommitted
+work as the branch `session-uncommitted`. Then every branch is fetched back into your checkout as
+`sandbox/<branch>` with `fetch.fsckObjects` on; fetching runs none of the clone's hooks or config. The
+clone is then deleted (the launcher says so if it cannot be), so no untrusted repository is left for a
+git-aware shell prompt to enter (if the
+fetch fails, the clone is kept only as a `.tar` archive under `~/.cache/development-department/clones/`).
+
+Review `sandbox/*` with `git log -p` or `git diff` before checking a branch out or merging it. The
+launcher warns when a branch changes files that can run on checkout, on `cd` or on commit: any dotfile
+or dot folder (`.gitattributes`, `.gitmodules`, `.husky/`, direnv and editor config, hook-manager rc
+files), `package.json`, `lefthook*`, `lint-staged.config.*`, any symlink or submodule, and your in-tree
+hooks directory (as configured and as resolved) or any folder above it. Check those with `git diff`, because checking the branch out can be enough to run them. The
+list is a review aid, not a guarantee: review every branch before checking it out. In the session, `host/*` are your branches as of its start and `origin` is your real upstream.
+
+The launcher builds a local image, mounts only the session clone at `/work`, uses a dedicated container home
 for Claude credentials, and passes no host API key or credential directory. The root filesystem is
 read-only, capabilities are dropped, `no-new-privileges` is set, and the Docker socket is not mounted.
 The agent sits on an internal-only network. Its only outbound route is a Squid proxy with the domain
@@ -101,10 +115,10 @@ own strict Bash sandbox is also enabled, with unsandboxed retries and fail-open 
 On the first run, sign in inside the container. The dedicated Docker volume retains that login for this
 project, not your host `~/.claude`. `CLAUDE_CODE_VERSION=<version> ./sandbox/run.sh ...` pins the CLI at
 image build time; pin the Squid image by digest for a production deployment. Use a clean checkout with
-test credentials only: mounting a project necessarily gives the agent access to files in that project.
+test credentials only: the clone necessarily gives the agent every committed file in that project.
 Review `sandbox/` before use and test your distribution's Docker/user-namespace policy. The launcher
 serializes sessions for the same checkout, stops the proxy and removes containers/networks on exit. To
-also remove the dedicated login volume, run `./sandbox/run.sh --project /path/to/project --cleanup`.
+also remove the dedicated login volume and any archived session clones, run `./sandbox/run.sh --project /path/to/project --cleanup`.
 
 ### Optional: code graph (CodeGraph)
 

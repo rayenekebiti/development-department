@@ -32,6 +32,9 @@ class RepositoryContract(unittest.TestCase):
         self.assertNotIn("/.ssh", compose)
         self.assertNotIn("/.aws", compose)
         self.assertNotIn("ANTHROPIC_API_KEY", compose)
+        # The agent works in a fresh clone; the operator's checkout (and its .git) is never mounted.
+        self.assertIn("${WORK_DIR:?", compose)
+        self.assertNotIn("PROJECT_DIR", compose)
 
     def test_container_egress_is_allowlisted(self):
         squid = (ROOT / "sandbox" / "squid.conf").read_text()
