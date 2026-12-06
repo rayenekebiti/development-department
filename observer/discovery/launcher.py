@@ -12,8 +12,8 @@ directory unreadable, writes only to the fixture and the hook state, and no netw
 cannot start, Bash does not run. Under it: a throwaway HOME holding only this checkout's hooks and a
 minimal allowlisted environment (these change $HOME and what is inherited; they are not a boundary), an
 exact-command Bash allowlist, deny rules for the file tools (Read/Edit cover Grep/Glob/Write; they do
-not cover Bash), a PreToolUse guard (command_guard.py) that rejects git options which write files or
-run programs and `--cwd` outside the fixture, and no file-edit rule beyond what acceptEdits allows in
+not cover Bash), a PreToolUse guard (command_guard.py) that allows only listed git subcommands and
+options and `--cwd` inside the fixture, and no file-edit rule beyond what acceptEdits allows in
 the working directory. It authenticates with a long-lived token from the environment
 (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, or ANTHROPIC_API_KEY). The operator's OAuth login
 file is never read or copied: a copied refresh token can rotate underneath the real session. Without a
@@ -78,8 +78,9 @@ TEST_COMMAND = "python3 -m unittest discover -s tests -v"
 TEST_COMMANDS = (TEST_COMMAND, "python3 -m unittest discover -s tests",
                  "python3 -I -m unittest discover -s tests -v", "python3 -I -m unittest discover -s tests")
 EVIDENCE_RUNNER = 'python3 -I "$HOME"/.claude/hooks/team/verification.py'
-# Prefix rules accept any later option; command_guard.py rejects the dangerous ones (--output, -c,
-# --ext-diff, --no-index, -C, --git-dir, ...) and the Bash sandbox blocks writes outside the fixture.
+# Prefix rules accept any later option; command_guard.py only passes the options it lists per subcommand
+# (so not --output, -c, --ext-diff, --no-index, -C, --git-dir or abbreviations like --out), and the
+# Bash sandbox blocks writes outside the fixture.
 GIT_RULES = (
     "git status:*", "git diff:*", "git show:*", "git log:*", "git ls-files:*", "git rev-parse:*",
     "git merge-base:*", "git branch:*", "git checkout:*", "git switch:*", "git add:*", "git commit:*",

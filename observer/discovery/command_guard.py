@@ -3,53 +3,145 @@
 
 The launcher allows git by subcommand prefix (`git diff:*`), and a prefix accepts any later option:
 `git diff --output=<path>` writes a file, `-c core.pager=<cmd>` or `--ext-diff` run a program, `-C`,
-`--git-dir` and `--work-tree` point git at another repository. This hook rejects those options anywhere
-in a command that runs git, and rejects `verification.py ... --cwd <path>` unless the path is inside the
-fixture (OBSERVER_FIXTURE_ROOT). It is a second layer under the Bash sandbox, not a replacement for it.
+`--git-dir` and `--work-tree` point git at another repository, and git accepts abbreviated long options
+(`--out=<path>`). So this hook is an allowlist, not a denylist: every git invocation, wherever it
+appears in the command, must use a known subcommand and only options listed for it. It also rejects
+`verification.py ... --cwd <path>` unless the path is absolute and inside the fixture
+(OBSERVER_FIXTURE_ROOT). It is a second layer under the Bash sandbox, not a replacement for it.
 
-Standard library only. Exit 2 with a reason on stderr denies the call; anything else allows it. A
-payload it cannot parse for a command that mentions git is denied (fail closed).
+Parsing: the command is split with shlex using punctuation characters, so `;`, `&&`, `|`, `(`, `)`,
+redirections and newlines end a segment even with no spaces around them. Within a segment, a token
+whose basename is `git` starts an invocation; env assignments before it, command or process
+substitution, and `$`, backticks, `{` or a leading `~` in its arguments are rejected (the shell, not this hook, would
+decide what they mean). A command it cannot parse and that mentions git or the runner is rejected.
+The check runs on the parsed tokens, so a spelling such as g""it is still a git call.
+Not covered, because the exact-command allowlist already refuses them: git inside a quoted `sh -c`
+string. Quoted tokens that equal `git` (a commit message that is just "git") are treated as a call.
+
+Standard library only. Exit 2 with a reason on stderr denies the call; anything else allows it.
 """
 import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
 
-FORBIDDEN_GIT_OPTIONS = frozenset({
-    "-c", "-C", "-o", "-O", "--output", "--ext-diff", "--no-index", "--exec", "--exec-path",
-    "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--upload-pack",
-    "--receive-pack", "--open-files-in-pager", "--paginate", "--pager", "--textconv", "--template",
-    "--separate-git-dir", "--no-verify",
-})
 RUNNER = "verification.py"
+CWD_OPTION = "--cwd"
+DIFF_OPTIONS = frozenset({
+    "--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--cached", "--staged",
+    "--no-color", "--patch", "-p", "--no-patch", "-s", "--summary", "--check", "--quiet", "-w",
+    "--ignore-all-space", "--ignore-space-change", "--diff-filter", "--find-renames", "-M",
+    "--no-renames", "--compact-summary", "--minimal", "--text", "-a", "--no-ext-diff",
+    "--raw", "--dirstat", "--merge-base", "--",
+})
+LOG_OPTIONS = DIFF_OPTIONS | frozenset({
+    "--oneline", "--graph", "--decorate", "--format", "--pretty", "--all", "-n", "--max-count",
+    "--since", "--until", "--author", "--grep", "--follow", "--no-merges", "--merges", "--first-parent",
+    "--reverse", "--abbrev-commit", "--skip", "--date", "-S", "-G", "--branches", "--tags",
+})
+# Per subcommand: the exact options that may follow it. A token that starts with "-" and is not listed
+# (judged by the part before "=") is rejected, which also rejects abbreviations such as `--out`.
+GIT_OPTIONS = {
+    "status": frozenset({"-s", "--short", "-b", "--branch", "--porcelain", "--ignored", "--no-renames", "--"}),
+    "diff": DIFF_OPTIONS,
+    "show": LOG_OPTIONS,
+    "log": LOG_OPTIONS,
+    "ls-files": frozenset({"-c", "--cached", "-o", "--others", "-m", "--modified", "-d", "--deleted",
+                           "-s", "--stage", "--exclude-standard", "--full-name", "--error-unmatch", "--"}),
+    "rev-parse": frozenset({"--show-toplevel", "--abbrev-ref", "--short", "--verify", "--is-inside-work-tree",
+                            "--show-prefix", "--symbolic-full-name", "--git-common-dir", "--show-cdup",
+                            "-q", "--quiet", "--"}),
+    "merge-base": frozenset({"--is-ancestor", "--fork-point", "--octopus", "--all", "--"}),
+    "branch": frozenset({"-a", "-r", "-v", "-vv", "-l", "--list", "--show-current", "--contains", "--merged",
+                         "--no-merged", "-d", "-D", "--delete", "-m", "-M", "--move", "-f", "--force",
+                         "--format"}),
+    "checkout": frozenset({"-b", "-B", "--detach", "-q", "--quiet", "--"}),
+    "switch": frozenset({"-c", "--create", "--detach", "-q", "--quiet"}),
+    "add": frozenset({"-A", "--all", "-u", "--update", "-N", "--intent-to-add", "-v", "-n", "--dry-run", "--"}),
+    "commit": frozenset({"-m", "--message", "-a", "-am", "--all", "--amend", "--no-edit", "-q", "--quiet",
+                         "--allow-empty", "-s", "--signoff", "--"}),
+    "cherry-pick": frozenset({"--continue", "--abort", "-n", "--no-commit", "-x", "--allow-empty"}),
+    "worktree": frozenset({"--porcelain", "-f", "--force"}),
+}
+WORKTREE_SUBCOMMANDS = frozenset({"list", "remove"})
+NUMERIC_OPTION = re.compile(r"^-(?:[nU])?\d+$")  # -5, -n5, -U3
+OPERATORS = re.compile(r"^[;&|<>()]+$")
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+EXPANSION = ("$", "`", "{")  # variables, substitution, brace expansion (`--out{put,}=x` is `--output=x`)
 
 
-def option_key(token):
-    return token.split("=", 1)[0]
+def tokenize(command):
+    """Tokens with control operators as their own tokens; newlines count as `;`."""
+    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True  # keeps `$HOME`, `HEAD:a.py` and `--out{put,}=x` whole
+    lexer.commenters = ""
+    return list(lexer)
 
 
-def check_git(tokens):
+def segments(tokens):
+    current = []
     for token in tokens:
-        key = option_key(token)
-        if key in FORBIDDEN_GIT_OPTIONS:
-            return f"git option {key} is not allowed in the controlled run"
-        # `-ofile` / `-ccore.pager=x`: a short option with its value attached
-        if len(token) > 2 and token[0] == "-" and token[1] in "cCoO":
-            return f"git option {token[:2]} is not allowed in the controlled run"
+        if OPERATORS.match(token):
+            if current:
+                yield current
+            current = []
+        else:
+            current.append(token)
+    if current:
+        yield current
+
+
+def option_allowed(token, allowed):
+    if NUMERIC_OPTION.match(token):
+        return True
+    return token.split("=", 1)[0] in allowed
+
+
+def check_git(segment, index):
+    """`segment[index]` is a git token; everything after it up to the segment end is its arguments."""
+    if any(ASSIGNMENT.match(token) for token in segment[:index]):
+        return "environment assignments before git are not allowed"
+    args = segment[index + 1:]
+    if not args or args[0].startswith("-"):
+        return "git global options are not allowed; name a subcommand first"
+    if any(token.startswith("~") or any(mark in token for mark in EXPANSION) for token in args):
+        return "shell expansion in a git command is not allowed"
+    subcommand, rest = args[0], args[1:]
+    allowed = GIT_OPTIONS.get(subcommand)
+    if allowed is None:
+        return f"git {subcommand} is not allowed in the controlled run"
+    if subcommand == "worktree":
+        if not rest or rest[0] not in WORKTREE_SUBCOMMANDS:
+            return "only git worktree list and git worktree remove are allowed"
+        rest = rest[1:]
+    for token in rest:
+        if token.startswith("-") and token != "-" and not option_allowed(token, allowed):
+            return f"git {subcommand} option {token.split('=', 1)[0]} is not allowed in the controlled run"
     return None
 
 
-def check_runner(tokens, root):
-    for index, token in enumerate(tokens):
-        if option_key(token) != "--cwd":
+def cwd_value(segment, index):
+    token = segment[index]
+    if "=" in token:
+        return token.split("=", 1)[1]
+    return segment[index + 1] if index + 1 < len(segment) else ""
+
+
+def check_runner(segment, root):
+    for index, token in enumerate(segment):
+        key = token.split("=", 1)[0]
+        # argparse accepts any unambiguous prefix of a long option: --c, --cw, --cwd
+        if not (key.startswith("--c") and CWD_OPTION.startswith(key)):
             continue
-        value = token.split("=", 1)[1] if "=" in token else (tokens[index + 1] if index + 1 < len(tokens) else "")
+        value = cwd_value(segment, index)
         if not root:
             return "--cwd is not allowed: the fixture root is unknown"
+        if not value.startswith("/") or any(mark in value for mark in EXPANSION):
+            return "--cwd must be an absolute path without shell expansion"
         try:
-            target = Path(os.path.expanduser(value)).resolve()
-            base = Path(root).resolve()
+            target, base = Path(value).resolve(), Path(root).resolve()
         except (OSError, RuntimeError, ValueError):
             return "--cwd could not be resolved"
         if target != base and base not in target.parents:
@@ -58,19 +150,27 @@ def check_runner(tokens, root):
 
 
 def reason(command, root):
-    if "git" not in command and RUNNER not in command:
-        return None
+    mentioned = "git" in command or RUNNER in command
     try:
-        tokens = shlex.split(command, comments=False, posix=True)
+        parsed = list(segments(tokenize(command)))
     except ValueError:
-        return "command could not be parsed"
-    names = {Path(token).name for token in tokens}
-    if "git" in names:
-        problem = check_git(tokens)
-        if problem:
-            return problem
-    if any(Path(token).name == RUNNER for token in tokens):
-        return check_runner(tokens, root)
+        return "command could not be parsed" if mentioned else None
+    named = {Path(token).name for segment in parsed for token in segment}
+    if not (mentioned or named & {"git", RUNNER}):
+        return None
+    if "`" in command or "$(" in command or "${" in command:
+        return "command substitution is not allowed in a git or evidence-runner command"
+    for segment in parsed:
+        for index, token in enumerate(segment):
+            name = Path(token).name
+            if name == "git":
+                problem = check_git(segment, index)
+            elif name == RUNNER:
+                problem = check_runner(segment, root)
+            else:
+                continue
+            if problem:
+                return problem
     return None
 
 
