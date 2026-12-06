@@ -73,6 +73,22 @@ class GitOptionTest(unittest.TestCase):
         ):
             self.assertDenied(command)
 
+    def test_words_the_shell_builds_differently_from_shlex_are_rejected(self):
+        # none of these contains the text `git` as shlex reads it, but bash runs git with --output
+        for command in (
+            "g$'it' diff --output=/tmp/x", "$'\\x67it' diff --output=/tmp/x", 'g$"it" diff --output=/tmp/x',
+            "a=gi; b=t; $a$b diff --output=/tmp/x", "X=git; $X diff --output=/tmp/x", "${X} diff",
+            "/usr/bin/gi[t] diff --output=/tmp/x", "gi{t,} diff --output=/tmp/x", "gi? diff --output=/tmp/x",
+            "/usr/bin/g* diff --output=/tmp/x", "env gi[t] diff --output=/tmp/x",
+            "command /usr/bin/gi[t] diff --output=/tmp/x", "FOO=1 gi[t] diff --output=/tmp/x",
+            "echo ok; gi[t] diff --output=/tmp/x", "echo `printf git` diff --output=/tmp/x",
+        ):
+            self.assertDenied(command)
+        # `$HOME` stays allowed (it is the evidence-runner path); other commands may still use globs as arguments
+        for command in ("ls *", "echo $HOME", 'python3 -I "$HOME"/x.py', "python3 -m unittest discover -s tests"):
+            self.assertIsNone(command_guard.reason(command, ""), command)
+        self.assertTrue(command_guard.reason("echo $HOMEX", ""))
+
     def test_comments_that_hide_a_command_from_the_parser_are_rejected(self):
         # bash: two commands, the quotes sit inside comments. shlex without comments: one quoted word.
         for command in (
