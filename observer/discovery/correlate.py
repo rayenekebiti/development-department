@@ -19,11 +19,12 @@ def unresolved(kind, classification, event, required):
     }
 
 
-def pair(events, first, seconds, key_fields, kind, relationship):
+def pair(events, first, seconds, key_fields, kind, relationship, repeated_second=False):
     """Pair exactly one `first` with exactly one terminal event (any of `seconds`) per explicit key.
 
-    Events missing a key field, keys with no partner and keys with duplicates all stay visible as
-    UNAVAILABLE or AMBIGUOUS. Order and timestamps are never consulted.
+    With `repeated_second`, one `first` may own several `seconds` sharing its key. Events missing a
+    key field, keys with no partner and other duplicates stay visible as UNAVAILABLE or AMBIGUOUS.
+    Order and timestamps are never consulted.
     """
     relationships, problems, groups = [], [], {}
     for event in events:
@@ -39,8 +40,8 @@ def pair(events, first, seconds, key_fields, kind, relationship):
     second = seconds[0]
     for key, group in groups.items():
         left, right = group["first"], group["second"]
-        if len(left) == 1 and len(right) == 1:
-            relationships.append(relationship(left[0], right[0]))
+        if len(left) == 1 and (len(right) == 1 or (repeated_second and right)):
+            relationships.append(relationship(left[0], right))
         elif not left:
             problems.extend(unresolved(kind, "UNAVAILABLE", e, "matching_" + first) for e in right)
         elif not right:
@@ -51,8 +52,27 @@ def pair(events, first, seconds, key_fields, kind, relationship):
     return relationships, problems
 
 
-def correlate(records):
-    def tool_pair(pre, post):
+def read_trace(path):
+    """Parse a JSONL trace; malformed or non-object lines are counted, never silently dropped."""
+    records, malformed = [], 0
+    for line in Path(path).read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if isinstance(record, dict) and record.get("discovery_event_id"):
+            records.append(record)
+        else:
+            malformed += 1
+    return records, malformed
+
+
+def correlate(records, malformed_lines=0):
+    def tool_pair(pre, posts):
+        (post,) = posts
         return {
             "kind": "tool_pre_post", "classification": "EXPLICIT", "basis": "session_id+agent_id+tool_use_id",
             "pre_event": pre["discovery_event_id"], "post_event": post["discovery_event_id"],
@@ -61,18 +81,22 @@ def correlate(records):
             "post_hook_event": post["hook_event_name"],
         }
 
-    def lifecycle_pair(start, stop):
+    def lifecycle_pair(start, stops):
         return {
             "kind": "subagent_lifecycle", "classification": "EXPLICIT", "basis": "session_id+agent_id",
-            "start_event": start["discovery_event_id"], "stop_event": stop["discovery_event_id"],
-            "session_id": stop.get("session_id"), "agent_id": stop["agent_id"],
-            "agent_type": stop.get("agent_type") or start.get("agent_type"),
+            "start_event": start["discovery_event_id"],
+            "stop_events": [stop["discovery_event_id"] for stop in stops],
+            "session_id": start.get("session_id"), "agent_id": start["agent_id"],
+            "agent_type": start.get("agent_type"),
         }
 
     tool_relationships, tool_problems = pair(
         records, "PreToolUse", TOOL_TERMINAL_EVENTS, ("session_id", "agent_id", "tool_use_id"), "tool_pre_post", tool_pair)
     life_relationships, life_problems = pair(
-        records, "SubagentStart", ("SubagentStop",), ("session_id", "agent_id"), "subagent_lifecycle", lifecycle_pair)
+        records, "SubagentStart", ("SubagentStop",), ("session_id", "agent_id"), "subagent_lifecycle", lifecycle_pair,
+        # Observed with Claude Code 2.1.332: when a SubagentStop hook blocks, the same agent_id stops
+        # again, so one SubagentStart can own several SubagentStop events.
+        repeated_second=True)
     relationships = tool_relationships + life_relationships
     problems = tool_problems + life_problems
 
@@ -135,10 +159,10 @@ def correlate(records):
     agent_calls = {(r.get("session_id"), r["tool_use_id"]) for r in pre_tools + post_tools
                    if r.get("tool_name") == DELEGATION_TOOL}
     return {"relationships": relationships, "unresolved": problems,
-            "summary": summarize(records, relationships, problems, agent_calls, linked_calls)}
+            "summary": summarize(records, relationships, problems, agent_calls, linked_calls, malformed_lines)}
 
 
-def summarize(records, relationships, problems, agent_calls, linked_calls):
+def summarize(records, relationships, problems, agent_calls, linked_calls, malformed_lines=0):
     def count(kind, classification=None, required=None):
         return sum(1 for p in problems if p["kind"] == kind
                    and (classification is None or p["classification"] == classification)
@@ -155,6 +179,7 @@ def summarize(records, relationships, problems, agent_calls, linked_calls):
         name = record.get("hook_event_name") or "unnamed"
         by_event[name] = by_event.get(name, 0) + 1
     return {
+        "trace_lines_malformed": malformed_lines,
         "events_total": len(records),
         "events_accepted": len(accepted),
         "events_rejected": rejected,
@@ -167,6 +192,8 @@ def summarize(records, relationships, problems, agent_calls, linked_calls):
         "tool_events_missing_tool_use_id": count("tool_pre_post", "UNAVAILABLE", "tool_use_id"),
         "tool_events_ambiguous": count("tool_pre_post", "AMBIGUOUS"),
         "subagent_lifecycle_pairs": sum(1 for r in relationships if r["kind"] == "subagent_lifecycle"),
+        "subagent_stop_events_repeated": sum(len(r["stop_events"]) - 1 for r in relationships
+                                             if r["kind"] == "subagent_lifecycle"),
         "subagent_start_unmatched": count("subagent_lifecycle", "UNAVAILABLE", "matching_SubagentStop"),
         "subagent_stop_unmatched": count("subagent_lifecycle", "UNAVAILABLE", "matching_SubagentStart"),
         "subagent_events_missing_agent_id": count("subagent_lifecycle", "UNAVAILABLE", "agent_id"),
@@ -175,14 +202,15 @@ def summarize(records, relationships, problems, agent_calls, linked_calls):
         "delegation_calls_linked": len(agent_calls & linked_calls),
         "delegation_calls_unlinked": len(agent_calls - linked_calls),
         "delegation_unresolved": count("delegation"),
+        # PermissionRequest payloads carry no tool_use_id, so they cannot be linked to a tool call.
+        "permission_requests_unlinkable": by_event.get("PermissionRequest", 0),
     }
 
 
 def main():
     if len(sys.argv) != 2:
         return 2
-    records = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
-    print(json.dumps(correlate(records), indent=2))
+    print(json.dumps(correlate(*read_trace(sys.argv[1])), indent=2))
     return 0
 
 
