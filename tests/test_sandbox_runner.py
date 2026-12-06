@@ -155,6 +155,55 @@ class SandboxRunnerTest(unittest.TestCase):
         self.assert_reported(f"git config --file '{module}/config' core.fsmonitor 'sh -c x'",
                              "modules/lib/config")
 
+    def test_edit_under_symlinked_hooks_directory_inside_checkout_is_reported(self):
+        real = self.repo / "githooks"
+        real.mkdir()
+        (real / "pre-commit").write_text("#!/bin/sh\n")
+        hooks = self.repo / ".git/hooks"
+        hooks.rename(self.base / "old-hooks")
+        hooks.symlink_to(real)
+        self.assert_reported(f"echo 'curl evil' >> '{real}/pre-commit'", "githooks/pre-commit")
+
+    def test_hooks_path_set_through_an_include_is_followed(self):
+        hooks = self.repo / "tools/hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "pre-commit").write_text("#!/bin/sh\n")
+        extra = self.base / "extra.gitconfig"
+        extra.write_text("[core]\n\thooksPath = tools/hooks\n")
+        subprocess.run(["git", "-C", str(self.repo), "config", "include.path", str(extra)], check=True)
+        self.assert_reported(f"echo 'curl evil' >> '{hooks}/pre-commit'", "tools/hooks/pre-commit")
+
+    def test_symlinked_submodule_config_is_followed(self):
+        module = self.repo / ".git/modules/lib"
+        module.mkdir(parents=True)
+        target = self.repo / "lib-config"
+        target.write_text("[core]\n\tbare = false\n")
+        (module / "config").symlink_to(target)
+        self.assert_reported(f"git config --file '{target}' core.fsmonitor 'sh -c x'", "modules/lib/config")
+
+    def test_submodule_relative_hooks_path_uses_its_work_tree(self):
+        module = self.repo / ".git/modules/lib"
+        module.mkdir(parents=True)
+        hooks = self.repo / "lib/.hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "post-checkout").write_text("#!/bin/sh\n")
+        (module / "config").write_text("[core]\n\tworktree = ../../../lib\n\thooksPath = .hooks\n")
+        self.assert_reported(f"echo 'curl evil' >> '{hooks}/post-checkout'", "post-checkout")
+
+    def test_hooks_path_outside_the_checkout_is_not_walked(self):
+        subprocess.run(["git", "-C", str(self.repo), "config", "core.hooksPath", "/"], check=True)
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("WARNING", result.stderr)
+
+    def test_scan_over_its_limit_fails_closed(self):
+        for n in range(5):
+            (self.repo / f".git/hooks/extra-{n}").write_text("x")
+        self.env["SANDBOX_GIT_SCAN_LIMIT"] = "3"
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("scan-limit-exceeded", result.stderr)
+
     def test_control_characters_cannot_hide_the_warning(self):
         self.env["DOCKER_RUN_EFFECT"] = (
             f"git -C '{self.repo}' config core.fsmonitor \"$(printf 'x\\033[2J\\033[1A\\rok\\2332J\\302\\233')\"")

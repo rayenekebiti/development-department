@@ -66,9 +66,15 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 # The checkout's .git is mounted read-write so agents can commit. Git hooks and config written there
 # would run on the host at the next git command, so fingerprint them and warn about any change.
-# Covered: .git itself, hooks (content, executable bit, symlink targets and the content they point
-# at), config with its includes, a core.hooksPath directory (even inside the checkout), and the
-# same files for submodules under .git/modules.
+# Covered: .git itself, hooks (content, executable bit, symlink targets and what they point at),
+# every config file with its includes, core.hooksPath directories, and submodules under .git/modules.
+# The container can only write inside the checkout, so directories are walked only when their
+# physical path is inside it. The whole scan is time- and size-bounded and fails closed: if it
+# cannot finish, the fingerprint differs and the warning fires.
+GIT_SCAN_LIMIT="${SANDBOX_GIT_SCAN_LIMIT:-5000}"
+bounded() {  # A planted FIFO in an include must not hang the launcher.
+  if command -v timeout >/dev/null 2>&1; then timeout 10 "$@"; else "$@"; fi
+}
 git_entry() {
   local mode=-
   if [ -x "$1" ]; then mode=x; fi
@@ -80,49 +86,81 @@ git_entry() {
   elif [ -e "$1" ]; then printf 'other %s\n' "$1"
   fi
 }
-git_tree() {
-  local p
+inside_project() {  # Print the physical path of directory $1 if it lies inside the checkout.
+  local real
+  real="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
+  case "$real" in "$PROJECT_DIR"|"$PROJECT_DIR"/*) printf '%s\n' "$real" ;; *) return 1 ;; esac
+}
+capped() {  # Pass through at most GIT_SCAN_LIMIT lines; past that, emit a never-matching line.
+  awk -v cap="$GIT_SCAN_LIMIT" -v nonce="$$-$RANDOM-$(date +%s)" \
+    'NR > cap { print "scan-limit-exceeded " nonce; exit } { print }'
+}
+git_tree() {  # $1 and, if it is a directory (or a link to one) inside the checkout, everything under it.
+  local p real
   git_entry "$1"
-  if [ -d "$1" ] && [ ! -L "$1" ]; then
-    find "$1" -mindepth 1 -print 2>/dev/null | while IFS= read -r p; do git_entry "$p"; done
+  if [ -d "$1" ] && real="$(inside_project "$1")"; then
+    find "$real" -mindepth 1 -print 2>/dev/null | capped | while IFS= read -r p; do
+      case "$p" in scan-limit-exceeded\ *) echo "$p" ;; *) git_entry "$p" ;; esac
+    done
   fi
 }
-bounded() {  # A planted FIFO in an include must not hang the launcher.
-  if command -v timeout >/dev/null 2>&1; then timeout 10 "$@"; else "$@"; fi
-}
-git_config_surface() {  # $1: a git config file
+git_config_surface() {  # $1: a git config file; $2: the work tree a relative core.hooksPath is based on
   local hooks_path
   git_entry "$1"
   [ -f "$1" ] || return 0
-  # Reading with --file runs no hooks or fsmonitor; --includes folds in included files.
   printf 'effective %s %s\n' "$1" "$(bounded git config --file "$1" --includes --list 2>&1 | cksum)"
-  hooks_path="$(bounded git config --file "$1" --get core.hooksPath 2>/dev/null || true)"
-  if [ -n "$hooks_path" ]; then
-    case "$hooks_path" in
-      "~"/*) hooks_path="$HOME/${hooks_path#\~/}" ;;
-      /*) ;;
-      *) hooks_path="$PROJECT_DIR/$hooks_path" ;;
-    esac
-    git_tree "$hooks_path"
-  fi
+  hooks_path="$(bounded git config --file "$1" --includes --get core.hooksPath 2>/dev/null || true)"
+  [ -n "$hooks_path" ] || return 0
+  case "$hooks_path" in
+    "~"/*) hooks_path="$HOME/${hooks_path#\~/}" ;;
+    /*) ;;
+    *) hooks_path="$2/$hooks_path" ;;
+  esac
+  git_tree "$hooks_path"
 }
-git_exec_surface() {
-  local g="$PROJECT_DIR/.git" p
+module_worktree() {  # Submodule configs record their work tree as core.worktree, relative to the gitdir.
+  local wt dir
+  dir="$(dirname "$1")"
+  wt="$(bounded git config --file "$1" --includes --get core.worktree 2>/dev/null || true)"
+  case "$wt" in
+    "") printf '%s\n' "$PROJECT_DIR" ;;
+    /*) printf '%s\n' "$wt" ;;
+    *) printf '%s\n' "$dir/$wt" ;;
+  esac
+}
+git_exec_surface_unbounded() {
+  local g="$PROJECT_DIR/.git" p real
   {
     git_entry "$g"
     git_tree "$g/hooks"
-    git_config_surface "$g/config"
-    for p in "$g/config.worktree" "$g/commondir" "$g/info/attributes" "$g"/worktrees/*/config.worktree; do
-      git_entry "$p"
+    for p in "$g/config" "$g/config.worktree" "$g"/worktrees/*/config.worktree; do
+      git_config_surface "$p" "$PROJECT_DIR"
     done
-    if [ -d "$g/modules" ] && [ ! -L "$g/modules" ]; then
-      find "$g/modules" \( -name config -o -name config.worktree -o -name commondir \) -type f -print 2>/dev/null |
-        while IFS= read -r p; do git_config_surface "$p"; done
-      find "$g/modules" -type d -name hooks -print 2>/dev/null | while IFS= read -r p; do git_tree "$p"; done
-    else
-      git_entry "$g/modules"
+    git_entry "$g/commondir"
+    git_entry "$g/info/attributes"
+    git_entry "$g/modules"
+    if [ -d "$g/modules" ] && real="$(inside_project "$g/modules")"; then
+      find "$real" \( -type l -o -name config -o -name config.worktree -o -name commondir -o -name hooks \) \
+        -print 2>/dev/null | capped | while IFS= read -r p; do
+        case "$p" in
+          scan-limit-exceeded\ *) echo "$p" ;;
+          */hooks) git_tree "$p" ;;
+          */config|*/config.worktree) git_config_surface "$p" "$(module_worktree "$p")" ;;
+          *) git_entry "$p" ;;
+        esac
+      done
     fi
   } | LC_ALL=C sort
+}
+git_exec_surface() {  # Time-bounded; a scan that cannot finish never matches the previous one.
+  export -f bounded git_entry inside_project capped git_tree git_config_surface module_worktree \
+    git_exec_surface_unbounded
+  export GIT_SCAN_LIMIT
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 60 bash -c git_exec_surface_unbounded || echo "scan-incomplete $$-$RANDOM-$(date +%s)"
+  else
+    git_exec_surface_unbounded
+  fi
 }
 # Paths, link targets and config values are written by the session: keep only printable ASCII,
 # tab and newline, so nothing can rewrite the terminal or hide the warning.
