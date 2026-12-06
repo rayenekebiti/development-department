@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Route frontend work to Astryx only when the project or user opts in.
 
-Reads the nearest package.json and prints a JSON routing decision. Existing
+Reads package.json in the given directory and prints a JSON routing decision. Existing
 Astryx projects keep their own setup. New adoption uses npm's semver parser to
 confirm that React and React DOM can select stable React 19 or later releases.
 """
@@ -56,7 +56,7 @@ try {
 
 
 def dependencies(manifest):
-    """Return direct dependencies, letting nearer sections fill missing names."""
+    """Return direct dependencies; dependencies override devDependencies, which override peerDependencies."""
     found = {}
     for section in ("peerDependencies", "devDependencies", "dependencies"):
         values = manifest.get(section, {})
@@ -164,7 +164,7 @@ def route_project(project, requested=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("project", nargs="?", default=".", help="directory containing the nearest package.json")
+    parser.add_argument("project", nargs="?", default=".", help="directory containing package.json (parent directories are not searched)")
     parser.add_argument("--requested", action="store_true", help="the user explicitly requested Astryx")
     args = parser.parse_args()
     print(json.dumps(route_project(args.project, args.requested), indent=2, sort_keys=True))

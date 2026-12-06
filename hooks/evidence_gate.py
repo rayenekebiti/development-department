@@ -11,7 +11,9 @@ import os
 import re
 import sys
 
-import verification
+# Settings run hooks with `python3 -I`, which leaves this directory off sys.path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import verification  # noqa: E402
 
 BLOCKER = re.compile(r"^\s*VERIFICATION BLOCKED:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 WORKTREE = re.compile(r"^\s*WORKTREE:\s*(.+?)\s*$", re.MULTILINE)

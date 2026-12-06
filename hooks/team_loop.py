@@ -19,7 +19,9 @@ import sys
 import tempfile
 import time
 
-import verification
+# Settings run hooks with `python3 -I`, which leaves this directory off sys.path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import verification  # noqa: E402
 
 MAX = int(os.environ.get("TEAM_LOOP_MAX", "12"))
 MAX_MINUTES = int(os.environ.get("TEAM_LOOP_MAX_MINUTES", "60"))
@@ -140,8 +142,9 @@ def continue_work(session, next_step, error=None):
         with locked(session):
             state = load(session)
             if state["paused"]:
-                print(json.dumps({"systemMessage": "Team loop is paused. Reply to reset its budget "
-                                                   "and let it keep going."}))
+                rejected = f"Completion rejected: {error} " if error else ""
+                print(json.dumps({"systemMessage": rejected + "Team loop is paused. Reply to reset its "
+                                                   "budget and let it keep going."}))
                 return
             state["count"] += 1
             state["repeats"] = (state["repeats"] + 1
@@ -151,7 +154,7 @@ def continue_work(session, next_step, error=None):
                 pause(session, f"Team loop paused after {MAX} automatic continues.", state)
                 return
             if time.time() - state["started_at"] > MAX_MINUTES * 60:
-                pause(session, f"Team loop paused after {MAX_MINUTES} minutes of automatic work.")
+                pause(session, f"Team loop paused after {MAX_MINUTES} minutes of automatic work.", state)
                 return
             if state["repeats"] >= 3:
                 pause(session, "Team loop paused: the same next step came up 4 times in a row without "
