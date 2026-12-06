@@ -246,7 +246,7 @@ class SandboxRunnerTest(unittest.TestCase):
         """
         result = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("WARNING: sandbox/risky changes files", result.stderr)
+        self.assertIn("WARNING: sandbox/risky changes dotfiles", result.stderr)
         for path in (".husky/pre-commit", "src/.gitattributes", "tools/hooks/post-checkout"):
             self.assertIn(path, result.stderr)
         self.assertNotIn("WARNING: sandbox/plain", result.stderr)
@@ -256,6 +256,40 @@ class SandboxRunnerTest(unittest.TestCase):
         again = self.run_launcher()
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertNotIn("WARNING: sandbox/risky", again.stderr)  # unchanged this session
+
+    def test_hook_manager_configs_case_and_resolved_hooks_path_are_flagged(self):
+        self.git("config", "core.hooksPath", "./x/../tools/hooks")
+        flagged = ["package.json", "lefthook-local.yaml", "web/LINT-STAGED.config.js", ".envrc",
+                   ".simple-git-hooks.json", ".Husky/pre-commit", ".vscode/tasks.json", "tools/hooks/pre-push"]
+        lines = ['cd "$WORK_DIR"', "git checkout -q -b managers", "mkdir -p web .Husky .vscode tools/hooks src"]
+        lines += [f"echo x > '{path}'" for path in flagged + ["src/main.py"]]
+        lines += ["git add -A && git commit -qm managers"]
+        self.env["DOCKER_RUN_EFFECT"] = "\n".join(lines)
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        warning = result.stderr.split("WARNING: sandbox/managers", 1)[1]
+        for path in flagged:
+            self.assertIn(f"    {path}\n", warning)
+        self.assertNotIn("src/main.py", warning)
+
+    def test_read_only_folders_left_by_the_session_are_still_deleted(self):
+        self.env["DOCKER_RUN_EFFECT"] = (
+            f"printf '%s' \"$WORK_DIR\" > '{self.markers}/work_dir'; mkdir -p \"$WORK_DIR/ro/deep\"; "
+            "touch \"$WORK_DIR/ro/deep/f\"; chmod 555 \"$WORK_DIR/ro/deep\" \"$WORK_DIR/ro\"")
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(Path((self.markers / "work_dir").read_text()).exists())
+        self.assertIn("session clone was deleted", result.stderr)
+
+    def test_clone_that_cannot_be_deleted_is_reported_not_claimed(self):
+        self.env["DOCKER_RUN_EFFECT"] = 'chmod 555 "$(dirname "$WORK_DIR")"'
+        try:
+            result = self.run_launcher()
+        finally:
+            self.clones_root().chmod(0o755)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not delete", result.stderr)
+        self.assertNotIn("session clone was deleted", result.stderr)
 
 
 class SnapshotTest(unittest.TestCase):

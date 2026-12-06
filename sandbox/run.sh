@@ -73,20 +73,28 @@ BASE="$(git -C "$PROJECT_DIR" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null 
 # Branch names, paths and commit subjects come from the session: print only printable ASCII.
 printable() { LC_ALL=C tr -cd '\011\012\040-\176'; }
 
-# Files that git or a hook manager can execute on checkout or commit. Checking out a branch that
-# changes them is enough to run them, so flag them before the operator does that.
-HOST_HOOKS_PATH="$(git -C "$PROJECT_DIR" config --get core.hooksPath 2>/dev/null || true)"
-HOST_HOOKS_PATH="${HOST_HOOKS_PATH#./}"
-HOST_HOOKS_PATH="${HOST_HOOKS_PATH%/}"
+# Files that can run on checkout, on cd, or on commit: anything under a dot-named file or folder
+# (.gitattributes filters, .gitmodules, .husky/, .githooks/, .envrc, .vscode/, hook-manager rc files),
+# hook-manager configs without a dot (package.json, lefthook*, lint-staged.config.*), and the checkout's
+# in-tree hooks directory as git resolves it. Matching is case-insensitive. This is a review aid, not a
+# boundary: the operator is told to inspect every branch with git diff before checking it out.
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+HOOKS_REL=""
+if hooks_abs="$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-path hooks 2>/dev/null)"; then
+  if [ -d "$hooks_abs" ]; then hooks_abs="$(cd "$hooks_abs" && pwd -P)"; fi
+  case "$hooks_abs" in
+    "$PROJECT_DIR"/.git|"$PROJECT_DIR"/.git/*) ;;
+    "$PROJECT_DIR"/*) HOOKS_REL="$(lower "${hooks_abs#"$PROJECT_DIR"/}")" ;;
+  esac
+fi
 risky_path() {
-  case "$1" in
-    .gitattributes|*/.gitattributes|.gitmodules|.husky/*|.githooks/*|.git-hooks/*|.lefthook/*) return 0 ;;
-    .pre-commit-config.yaml|.pre-commit-hooks.yaml|lefthook.yml|.lefthook.yml|lefthook-local.yml) return 0 ;;
-  esac
-  case "$HOST_HOOKS_PATH" in
-    ""|/*|"~"*) return 1 ;;
-  esac
-  case "$1" in "$HOST_HOOKS_PATH"/*) return 0 ;; esac
+  local p
+  p="$(lower "$1")"
+  case "/$p" in */.*) return 0 ;; esac
+  case "${p##*/}" in package.json|lefthook*|lint-staged.config.*) return 0 ;; esac
+  if [ -n "$HOOKS_REL" ]; then
+    case "$p" in "$HOOKS_REL"/*) return 0 ;; esac
+  fi
   return 1
 }
 flag_risky_branches() {  # $1: refs before the fetch, $2: refs after
@@ -98,7 +106,7 @@ flag_risky_branches() {  # $1: refs before the fetch, $2: refs after
     risky="$(git -C "$PROJECT_DIR" diff --name-only --no-ext-diff --no-textconv -z "$BASE" "$ref" -- |
       while IFS= read -r -d '' path; do if risky_path "$path"; then printf '    %s\n' "$path"; fi; done)"
     if [ -n "$risky" ]; then
-      printf 'WARNING: %s changes files that git or a hook manager can run when you check it out or commit:\n' \
+      printf 'WARNING: %s changes dotfiles, hook-manager config or hook files, which can run on checkout, cd or commit:\n' \
         "${ref#refs/remotes/}"
       printf '%s\n' "$risky"
       printf '  Review them with: git diff %s %s -- <path>   (do not check the branch out first)\n' \
@@ -107,8 +115,17 @@ flag_risky_branches() {  # $1: refs before the fetch, $2: refs after
   done | printable
 }
 
+remove_clone() {  # The session may leave read-only folders; never claim a removal that did not happen.
+  chmod -R u+w "$WORK_DIR" 2>/dev/null || true
+  rm -rf "$WORK_DIR" 2>/dev/null || true
+  if [ -e "$WORK_DIR" ] || [ -L "$WORK_DIR" ]; then
+    echo "WARNING: could not delete $WORK_DIR. Do not cd into it or run git there; delete it yourself." >&2
+    return 1
+  fi
+}
+
 archive_clone() {  # Keep a failed session's clone only as an archive nobody can cd into.
-  if tar -C "$CLONES_ROOT" -cf "$WORK_DIR.tar" "$(basename "$WORK_DIR")" && rm -rf "$WORK_DIR"; then
+  if tar -C "$CLONES_ROOT" -cf "$WORK_DIR.tar" "$(basename "$WORK_DIR")" && remove_clone; then
     echo "The session's clone was archived to $WORK_DIR.tar. It holds untrusted git metadata:" >&2
     echo "list it with tar -tf, extract it only into a throwaway location, and never run git there." >&2
   else
@@ -126,15 +143,18 @@ fetch_back() {
     archive_clone
     return 1
   fi
-  rm -rf "$WORK_DIR"
+  local removed=1
+  remove_clone || removed=0
   after="$(git -C "$PROJECT_DIR" for-each-ref --format='%(objectname) %(refname)' refs/remotes/sandbox/)"
   {
     echo "Session branches are now in this checkout as sandbox/* (uncommitted work: sandbox/session-uncommitted)."
     git -C "$PROJECT_DIR" for-each-ref --format='  %(refname:short) %(objectname:short) %(subject)' \
       refs/remotes/sandbox/ | printable
-    echo "Review with git log -p / git diff before checking out or merging. The session clone was deleted."
+    echo "Review every branch with git log -p / git diff before checking it out or merging it."
+    if [ "$removed" = 1 ]; then echo "The session clone was deleted."; fi
     flag_risky_branches "$before" "$after"
   } >&2
+  [ "$removed" = 1 ]
 }
 
 cleanup() {
