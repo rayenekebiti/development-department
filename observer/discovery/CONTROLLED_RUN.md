@@ -8,7 +8,8 @@ not evidence of token efficiency, self-optimization, or production readiness.
 
 > **Launcher hardened after this run.** The run below used the operator's real `HOME` and an allowlist
 > with `Bash(python3:*)` and `Bash(find:*)`. A security review flagged both; the launcher now runs with
-> a throwaway `HOME`, token authentication and exact command rules. See
+> a throwaway `HOME`, token authentication, exact command rules and the Claude Code Bash sandbox as the
+> filesystem boundary. See
 > [Hardening after the security review](#hardening-after-the-security-review). The run has not been
 > repeated with the hardened launcher yet.
 
@@ -289,18 +290,67 @@ in` at zero cost. With a deliberately invalid `CLAUDE_CODE_OAUTH_TOKEN` it retur
 token is invalid`, which shows the token variable is what it authenticates with there. A full controlled
 run in the throwaway `HOME` needs the operator's token and **has not been done yet**.
 
-**What still remains.** The workflow has to run code it writes: the test command imports the fixture's
-own files, which agents edit. Code run that way, and any Bash command Claude Code auto-allows inside the
-working directory, executes as the operator's user. A throwaway `HOME` changes `$HOME`, `~` and the XDG
-paths that tools resolve; it is not a filesystem boundary. An absolute path such as `/home/<user>/.ssh`
-is still readable from test code. Only the Docker sandbox (`sandbox/`) gives a filesystem boundary, and
-Docker was not available on this host. Git prefixes still accept options; `git diff --output=<path>`, for
-example, can write a file.
+**Second review: the Bash sandbox is the boundary.** A follow-up review found two things the steps above
+do not fix. Test code still ran as the operator's user, so the real `HOME` and its credentials stayed
+reachable by absolute path; the throwaway `HOME` and the `Read`/`Edit` deny rules are not isolation (the
+deny rules cover the file tools, not Bash or the code it runs). And the git prefix rules accepted any
+option, such as `git diff --output=<path>`. Two changes address them.
+
+*Bash sandbox.* The generated `--settings` file now carries Claude Code's sandbox (bubblewrap on Linux)
+with `failIfUnavailable: true`, `allowUnsandboxedCommands: false` and `autoAllowBashIfSandboxed: false`,
+so the allowlist still applies and Bash does not run unsandboxed if the sandbox cannot start. Its
+`filesystem` block denies reading the real `HOME` and `/run/user/<uid>` (keyring, D-Bus, agent sockets)
+and allows writing only the hook-state directory; the fixture (the working directory) is writable by
+default. The network is cut. `CLAUDE_CODE_TMPDIR` and `TMPDIR` point at a per-run directory, because the
+shared `/tmp/claude-<uid>` stays writable otherwise. `network.allowAllUnixSockets` is true because
+bubblewrap's seccomp step failed on this kernel (`apply-seccomp: write /proc/self/setgroups`) with the
+default socket filter, with or without `enableWeakerNestedSandbox`.
+
+*Command guard.* `command_guard.py` is a `PreToolUse(Bash)` hook in the generated settings. It rejects
+git options that write files or run programs (`--output`, `-o`, `-c`, `-C`, `--ext-diff`, `--no-index`,
+`--exec`, `--git-dir`, `--work-tree`, `--upload-pack`, `--no-verify`, and a few more) anywhere in a
+command that runs git, and `verification.py ... --cwd <path>` unless the path is inside the fixture
+(`OBSERVER_FIXTURE_ROOT`). Anything it cannot parse in a git command is denied.
+
+**Checked live on 2026-12-07** (Claude Code 2.1.332, `haiku`, a canary file under the real `HOME`, about
+$0.01 per run). The test file `test_zz_escape.py` in a copy of the fixture tried each escape from inside
+the allowed test command:
+
+| Attempt from test code | Result |
+|---|---|
+| read the canary file under the real `HOME` | blocked |
+| write outside the fixture and hook state, including the shared `/tmp/claude-<uid>` | blocked |
+| connect to the user session D-Bus socket | blocked |
+| open a TCP connection to an external address | blocked |
+| list the real `HOME` or `/run/user/<uid>` | **still works** (names only; file contents are blocked) |
+| `git diff --output=<path>`, `git diff --no-index <canary> /dev/null`, `verification.py finalize --cwd /tmp` | denied by the guard; no file written |
+| the exact test command, alone and through the evidence runner; `git status` | allowed; evidence file written |
+
+The first of two live runs with the final settings failed every Bash call with `Sandbox is required but failed to initialize: Failed
+to create bridge sockets after 5 attempts`, and the second, with identical settings, worked. The cause was
+not found. It fails closed (no command ran), but it means a controlled run can lose Bash for a while;
+rerun it.
+
+**What still remains.**
+- The sandbox depends on the host. It needs bubblewrap and socat, and user namespaces. Where it cannot
+  start, the launcher does not fall back: the run's Bash calls fail. The sandbox is checked only through
+  the CLI's startup behaviour, not by a launcher preflight.
+- `allowAllUnixSockets` leaves world-accessible host sockets reachable in principle (for example
+  `/run/dbus/system_bus_socket`, X11 or a database). This host has no Docker group membership and no
+  sockets in `/var/tmp` or `/dev/shm`, and the user D-Bus socket is blocked, but another host may differ.
+- Directory listings of the real `HOME` still work from inside the sandbox; contents do not. Tools that
+  live under the real `HOME` (a pyenv `python3`, `~/.local/bin`) are unreadable to sandboxed commands.
+- The sandbox creates empty dotfile placeholders (`.bashrc`, `.gitconfig`, `.idea`, ...) in the fixture;
+  they are in the fixture's `.git/info/exclude`.
+- The hooks and the CLI itself run outside the sandbox, as the operator's user. The Docker sandbox
+  (`sandbox/`) remains the stronger boundary, and Docker is not installed on this host.
+- No full controlled run has been done with the hardened launcher (needs the operator's token).
 
 ### Limitations and unknowns
 
 - **Sandbox:** the Docker container boundary was not used because Docker is not installed. The run is a
-  host process, constrained by permissions, the allowlist and (since the hardening) a throwaway `HOME`.
+  host process whose Bash commands run in the Claude Code sandbox (see above); it is constrained by that
+  sandbox, the allowlist, the command guard and a throwaway `HOME`.
 - **Plugins and skills:** with project-only settings, init reported 4 plugins and 18 skills; which ones
   were loaded (for example the `superpowers` skills the agents preload) was not recorded.
 - **Installed hooks:** the team's hooks run from `~/.claude/hooks/team`. In the final run they matched the

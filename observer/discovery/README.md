@@ -35,11 +35,19 @@ Tests use temporary directories and never invoke Claude or access the network. `
   this checkout's `agents/*.md` as project agents;
 - it loads only project settings plus a generated `--settings` file: the probe on every hook event and
   the repository's `settings/settings-snippet.json` hooks and `worktree.baseRef`, unchanged;
-- the CLI runs with a **throwaway `HOME`** beside the fixture that holds only this checkout's
-  `hooks/*.py` at `.claude/hooks/team/`, an environment built from an allowlist (`PATH`, locale, proxy
-  and CA variables, the token variable; `XDG_*` inside the throwaway `HOME`; no `SSH_AUTH_SOCK`, D-Bus,
-  other tokens or host `CLAUDE*` session variables), and `--disallowedTools` denying `Read`/`Edit` (and
-  so `Grep`/`Glob`/`Write`) anywhere under the real `HOME`;
+- every Bash command, test code included, runs in Claude Code's **Bash sandbox** (bubblewrap), enabled
+  fail closed in the generated settings: the real `HOME` and `/run/user/<uid>` are unreadable, writes go
+  only to the fixture and the hook state, the network is cut, and `CLAUDE_CODE_TMPDIR`/`TMPDIR` are a
+  per-run directory. If the sandbox cannot start, Bash does not run. This is the only filesystem
+  boundary; it needs bubblewrap, socat and user namespaces on the host;
+- around it: a **throwaway `HOME`** beside the fixture that holds only this checkout's `hooks/*.py` at
+  `.claude/hooks/team/`, an environment built from an allowlist (`PATH`, locale, proxy and CA variables,
+  the token variable; `XDG_*` inside the throwaway `HOME`; no `SSH_AUTH_SOCK`, D-Bus, other tokens or host
+  `CLAUDE*` session variables) and `--disallowedTools` denying `Read`/`Edit` (so `Grep`/`Glob`/`Write`)
+  under the real `HOME`. These change `$HOME` and what is inherited, and cover the file tools; they do not
+  isolate Bash;
+- `command_guard.py`, a `PreToolUse(Bash)` hook, rejects git options that write files or run programs
+  (`--output`, `-c`, `--ext-diff`, `--no-index`, ...) and `verification.py --cwd` outside the fixture;
 - it authenticates with `CLAUDE_CODE_OAUTH_TOKEN` (create one with `claude setup-token`) or
   `ANTHROPIC_API_KEY` from the environment and stops before starting the CLI if neither is set. It never
   reads or copies the operator's login file (a copied OAuth refresh token can rotate under the real one);

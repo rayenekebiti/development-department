@@ -97,6 +97,34 @@ class LauncherPermissionTest(unittest.TestCase):
                          "Read(//home/operator/**),Edit(//home/operator/**)")
 
 
+class LauncherSandboxTest(unittest.TestCase):
+    def test_sandbox_is_enabled_and_fails_closed(self):
+        sandbox = launcher.sandbox_settings(Path("/home/x"), Path("/tmp/state"))
+        self.assertIs(sandbox["enabled"], True)
+        self.assertIs(sandbox["failIfUnavailable"], True)
+        self.assertIs(sandbox["allowUnsandboxedCommands"], False)
+        self.assertIs(sandbox["autoAllowBashIfSandboxed"], False)
+        self.assertNotIn("enableWeakerNestedSandbox", sandbox)
+
+    def test_sandbox_hides_the_real_home_and_runtime_dir_and_limits_writes(self):
+        sandbox = launcher.sandbox_settings(Path("/home/x"), Path("/tmp/state"))
+        self.assertEqual(sandbox["filesystem"]["denyRead"], ["/home/x", str(launcher.runtime_dir())])
+        self.assertEqual(sandbox["filesystem"]["allowWrite"], ["/tmp/state"])
+        self.assertNotIn("allowedDomains", sandbox.get("network", {}))
+
+    def test_observer_settings_install_the_bash_guard(self):
+        groups = launcher.observer_settings()["hooks"]["PreToolUse"]
+        guards = [group for group in groups if "command_guard.py" in json.dumps(group)]
+        self.assertEqual(len(guards), 1)
+        self.assertEqual(guards[0]["matcher"], "Bash")
+
+    def test_every_git_rule_is_covered_by_the_option_guard(self):
+        # prefix rules accept options, so the guard must be in place for each of them
+        import command_guard
+        for flag in ("--output=/x", "-c", "--ext-diff", "--no-index"):
+            self.assertTrue(command_guard.reason(f"git diff {flag}", ""), flag)
+
+
 class LauncherHomeIsolationTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -187,6 +215,18 @@ class LauncherHomeIsolationTest(unittest.TestCase):
         status = json.loads((run_dir / "run.json").read_text())
         self.assertEqual(status["outcome"], "workflow_returned")
         self.assertNotIn("test-token", json.dumps(status))
+        settings = json.loads((run_dir / "observer-settings.json").read_text())
+        state = Path(status["fixture"]["hook_state_path"])
+        self.assertEqual(settings["sandbox"], launcher.sandbox_settings(real, state))
+        self.assertEqual(argv[argv.index("--settings") + 1], str(run_dir / "observer-settings.json"))
+        tmp = Path(env["CLAUDE_CODE_TMPDIR"])
+        self.assertEqual(env["TMPDIR"], str(tmp))
+        self.assertTrue(launcher.within(tmp, fixtures))
+        self.assertEqual(env["OBSERVER_FIXTURE_ROOT"], str(cwd))
+        self.assertEqual(status["configuration"]["bash_sandbox"]["failIfUnavailable"], True)
+        self.assertIn("not a filesystem boundary", status["environment"]["home_isolation"])
+        exclude = (cwd / ".git" / "info" / "exclude").read_text().split()
+        self.assertIn(".bashrc", exclude)
 
     def test_within(self):
         self.assertTrue(launcher.within(self.root / "a" / "b", self.root))
