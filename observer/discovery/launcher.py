@@ -329,7 +329,8 @@ def main():
     fixture = fixture_parent / run_id
     fixture_parent.mkdir(parents=True, exist_ok=True)
     try:
-        status["fixture"] = {"path": str(fixture), "base_commit": prepare_fixture(fixture)}
+        status["fixture"] = {"path": str(fixture), "base_commit": prepare_fixture(fixture),
+                             "hook_state_path": str(fixture_parent / (run_id + "-hook-state"))}
     except (OSError, subprocess.CalledProcessError):
         status["outcome"] = "fixture_setup_failed"
         status["failure_category"] = "FIXTURE"
@@ -344,7 +345,9 @@ def main():
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("CLAUDE") or key in AUTH_VARIABLES}
     status["environment"]["inherited_claude_session_variables_removed"] = len(os.environ) - len(env)
-    state = run_dir / "state"
+    # The team's evidence runner keeps command lines and output tails; keep that state with the
+    # disposable fixture, outside the repository, so the run directory holds only sanitized files.
+    state = fixture_parent / (run_id + "-hook-state")
     env.update({
         "CLAUDE_DISCOVERY_TRACE": str(trace),
         "TEAM_LOOP_STATE_DIR": str(state / "team-loop"),
@@ -399,9 +402,8 @@ def main():
         status["trace_sha256"] = sha256_file(trace)
         try:
             sys.path.insert(0, str(DISCOVERY))
-            from correlate import correlate
-            records = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
-            correlations = correlate(records)
+            from correlate import correlate, read_trace
+            correlations = correlate(*read_trace(trace))
             (run_dir / "correlations.json").write_text(json.dumps(correlations, indent=2) + "\n")
             status["correlation_summary"] = correlations["summary"]
         except (ValueError, KeyError):
