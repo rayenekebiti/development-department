@@ -263,6 +263,29 @@ class TeamLoopTest(RepositoryCase):
             final = verification.finalize([check["id"]], str(self.repo), False)
         self.assertEqual(self.stop(f"FINALIZED: {final['id']}\nSTATUS: VERIFIED"), "")
 
+    def test_status_quoted_mid_message_is_ignored(self):
+        for status in ("VERIFIED", "IN PROGRESS - next: x", "NEEDS YOU - y", "BLOCKED - z"):
+            with self.subTest(status=status):
+                message = (f"The hook rejects `STATUS: {status}` without proof.\n"
+                           f"> STATUS: {status}\n\nThat is all.")
+                self.assertEqual(self.stop(message), "")
+        self.assertFalse((self.loop / "session.json").exists())
+
+    def test_status_must_start_the_final_line(self):
+        self.assertEqual(self.stop("Done. Final: STATUS: VERIFIED"), "")
+
+    def test_bold_status_and_closing_fence_still_count(self):
+        output = self.stop("```text\nall good\n**STATUS: IN PROGRESS - next: write tests**\n```\n\n")
+        self.assertIn("keep going with: write tests", output)
+
+    def test_content_block_messages_keep_their_lines(self):
+        event = {"session_id": "session", "cwd": str(self.repo), "last_assistant_message": [
+            {"type": "text", "text": "Quoting `STATUS: VERIFIED` here."},
+            {"type": "text", "text": "STATUS: IN PROGRESS - next: build"}]}
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            team_loop.on_stop(event)
+        self.assertIn("keep going with: build", output.getvalue())
+
     def test_turn_budget_pauses(self):
         with mock.patch.object(team_loop, "MAX", 1):
             self.assertIn("auto-continue 1/1", self.stop("STATUS: IN PROGRESS - next: one"))

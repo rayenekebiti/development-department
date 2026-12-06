@@ -26,7 +26,21 @@ import verification  # noqa: E402
 MAX = int(os.environ.get("TEAM_LOOP_MAX", "12"))
 MAX_MINUTES = int(os.environ.get("TEAM_LOOP_MAX_MINUTES", "60"))
 REQUIRE_CI = os.environ.get("TEAM_REQUIRE_CI", "").lower() in {"1", "true", "yes", "on"}
-STATUS = re.compile(r"STATUS:\s*\**\s*(VERIFIED|IN PROGRESS|NEEDS YOU|BLOCKED)\b[\s\-–—:]*(.*)", re.I)
+# Only the final line counts (the team lead's contract), so a status quoted mid-message, e.g. in an
+# explanation of this hook, is not a claim. A closing code fence after it is allowed.
+STATUS = re.compile(r"^\s*\**\s*STATUS:\s*\**\s*(VERIFIED|IN PROGRESS|NEEDS YOU|BLOCKED)\b[\s\-–—:]*(.*)$",
+                    re.I)
+FENCE = re.compile(r"^\s*(```|~~~)\s*$")
+
+
+def final_status(msg):
+    """Return (status, rest) from the last non-empty, non-fence line, or None."""
+    for line in reversed((msg or "").splitlines()):
+        if not line.strip() or FENCE.match(line):
+            continue
+        match = STATUS.match(line)
+        return match.groups() if match else None
+    return None
 
 
 def state_dir():
@@ -176,14 +190,16 @@ def continue_work(session, next_step, error=None):
 def on_stop(event):
     session = event.get("session_id", "")
     msg = event.get("last_assistant_message")
-    if isinstance(msg, (list, dict)):
-        msg = json.dumps(msg)
+    if isinstance(msg, list):  # content blocks: keep the text with its line breaks
+        msg = "\n".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in msg)
+    elif isinstance(msg, dict):
+        msg = msg.get("text") if isinstance(msg.get("text"), str) else json.dumps(msg)
     if not msg:
         msg = last_text_from_transcript(event.get("transcript_path", ""))
-    matches = STATUS.findall(msg or "")
-    if not matches:
+    found = final_status(msg)
+    if not found:
         return
-    status, rest = matches[-1]
+    status, rest = found
     status = status.upper()
     next_step = re.sub(r"^\s*next\s*:\s*", "", rest.strip(), flags=re.I).strip("* ")[:300]
 
