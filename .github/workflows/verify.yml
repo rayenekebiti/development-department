@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check shell syntax
-        run: bash -n install.sh sandbox/run.sh sandbox/entrypoint.sh
+        run: bash -n install.sh sandbox/run.sh sandbox/entrypoint.sh sandbox/snapshot.sh
       - name: Compile Python
         run: python3 -m compileall -q hooks improve tests optimize observer tools
       - name: Test hooks and verification

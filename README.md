@@ -91,12 +91,17 @@ expressions. You need Docker with the Compose plugin.
 
 The container never sees your checkout. Each run gets a fresh clone of its current `HEAD` (uncommitted
 and untracked files are not copied), so nothing the session writes - git hooks, config, filters - can run
-on your machine through your checkout's `.git`. When the session ends, its branches are fetched back
-into your checkout as `sandbox/<branch>` with `fetch.fsckObjects` on; fetching runs none of the clone's
-hooks or config. Review and merge them like any other branch. The clone, including uncommitted files,
-stays under `~/.cache/development-department/clones/`: read files there with normal tools, but do not
-run git inside it, because its hooks and config are untrusted. In the clone, `host/*` are your branches
-as of the start of the session and `origin` is your real upstream.
+on your machine through your checkout's `.git`. When Claude exits, the container saves any uncommitted
+work as the branch `session-uncommitted`. Then every branch is fetched back into your checkout as
+`sandbox/<branch>` with `fetch.fsckObjects` on; fetching runs none of the clone's hooks or config. The
+clone is then deleted, so no untrusted repository is left for a git-aware shell prompt to enter (if the
+fetch fails, the clone is kept only as a `.tar` archive under `~/.cache/development-department/clones/`).
+
+Review `sandbox/*` with `git log -p` or `git diff` before checking a branch out or merging it. The
+launcher warns when a branch changes files that git or a hook manager can run on checkout or commit
+(`.gitattributes`, `.gitmodules`, `.husky/`, `.githooks/`, pre-commit and lefthook config, and your
+`core.hooksPath` directory): check those with `git diff`, because checking the branch out is enough to run
+them. In the session, `host/*` are your branches as of its start and `origin` is your real upstream.
 
 The launcher builds a local image, mounts only the session clone at `/work`, uses a dedicated container home
 for Claude credentials, and passes no host API key or credential directory. The root filesystem is
@@ -111,8 +116,7 @@ image build time; pin the Squid image by digest for a production deployment. Use
 test credentials only: the clone necessarily gives the agent every committed file in that project.
 Review `sandbox/` before use and test your distribution's Docker/user-namespace policy. The launcher
 serializes sessions for the same checkout, stops the proxy and removes containers/networks on exit. To
-also remove the dedicated login volume and this project's session clones (after fetching back the last
-session's branches), run `./sandbox/run.sh --project /path/to/project --cleanup`.
+also remove the dedicated login volume and any archived session clones, run `./sandbox/run.sh --project /path/to/project --cleanup`.
 
 ### Optional: code graph (CodeGraph)
 

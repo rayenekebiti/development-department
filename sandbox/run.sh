@@ -61,31 +61,79 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   exit 2
 fi
 # The container never sees this checkout. It works in a fresh clone, so nothing it writes there (git
-# hooks, config, filters) can run on the host through this checkout's .git. Committed work comes back
-# with a fetch, which runs none of the clone's hooks or config (fsck checks every incoming object).
+# hooks, config, filters) can run on the host through this checkout's .git. Inside the container the
+# entrypoint saves uncommitted work as the branch session-uncommitted. Afterwards every branch comes
+# back with a fetch, which runs none of the clone's hooks or config (fsck checks every incoming object),
+# and the clone is deleted, so no untrusted repository is left for a git-aware shell prompt to enter.
 CLONES_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/development-department/clones/$COMPOSE_PROJECT_NAME"
 WORK_DIR="$CLONES_ROOT/$(date +%Y%m%d-%H%M%S)-$$"
 export WORK_DIR
-# Branch names and commit subjects come from the session: print only printable ASCII.
+EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+BASE="$(git -C "$PROJECT_DIR" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null || echo "$EMPTY_TREE")"
+# Branch names, paths and commit subjects come from the session: print only printable ASCII.
 printable() { LC_ALL=C tr -cd '\011\012\040-\176'; }
 
+# Files that git or a hook manager can execute on checkout or commit. Checking out a branch that
+# changes them is enough to run them, so flag them before the operator does that.
+HOST_HOOKS_PATH="$(git -C "$PROJECT_DIR" config --get core.hooksPath 2>/dev/null || true)"
+HOST_HOOKS_PATH="${HOST_HOOKS_PATH#./}"
+HOST_HOOKS_PATH="${HOST_HOOKS_PATH%/}"
+risky_path() {
+  case "$1" in
+    .gitattributes|*/.gitattributes|.gitmodules|.husky/*|.githooks/*|.git-hooks/*|.lefthook/*) return 0 ;;
+    .pre-commit-config.yaml|.pre-commit-hooks.yaml|lefthook.yml|.lefthook.yml|lefthook-local.yml) return 0 ;;
+  esac
+  case "$HOST_HOOKS_PATH" in
+    ""|/*|"~"*) return 1 ;;
+  esac
+  case "$1" in "$HOST_HOOKS_PATH"/*) return 0 ;; esac
+  return 1
+}
+flag_risky_branches() {  # $1: refs before the fetch, $2: refs after
+  local obj ref path risky
+  printf '%s\n' "$2" | while read -r obj ref; do
+    [ -n "$ref" ] || continue
+    # Branches this session did not change were already reported by an earlier run.
+    if printf '%s\n' "$1" | grep -qxF "$obj $ref"; then continue; fi
+    risky="$(git -C "$PROJECT_DIR" diff --name-only --no-ext-diff --no-textconv -z "$BASE" "$ref" -- |
+      while IFS= read -r -d '' path; do if risky_path "$path"; then printf '    %s\n' "$path"; fi; done)"
+    if [ -n "$risky" ]; then
+      printf 'WARNING: %s changes files that git or a hook manager can run when you check it out or commit:\n' \
+        "${ref#refs/remotes/}"
+      printf '%s\n' "$risky"
+      printf '  Review them with: git diff %s %s -- <path>   (do not check the branch out first)\n' \
+        "$(git -C "$PROJECT_DIR" rev-parse --short "$BASE")" "${ref#refs/remotes/}"
+    fi
+  done | printable
+}
+
+archive_clone() {  # Keep a failed session's clone only as an archive nobody can cd into.
+  if tar -C "$CLONES_ROOT" -cf "$WORK_DIR.tar" "$(basename "$WORK_DIR")" && rm -rf "$WORK_DIR"; then
+    echo "The session's clone was archived to $WORK_DIR.tar. It holds untrusted git metadata:" >&2
+    echo "list it with tar -tf, extract it only into a throwaway location, and never run git there." >&2
+  else
+    echo "WARNING: could not archive $WORK_DIR. Delete it; do not cd into it or run git there." >&2
+  fi
+}
+
 fetch_back() {
-  [ -d "$WORK_DIR/.git" ] || return 0
+  local before after
+  [ -e "$WORK_DIR" ] || return 0
+  before="$(git -C "$PROJECT_DIR" for-each-ref --format='%(objectname) %(refname)' refs/remotes/sandbox/)"
   if ! git -C "$PROJECT_DIR" -c fetch.fsckObjects=true -c protocol.file.allow=always \
       fetch --quiet --no-tags --no-write-fetch-head "file://$WORK_DIR" '+refs/heads/*:refs/remotes/sandbox/*'; then
-    echo "Fetching the session's branches failed; its clone is kept at $WORK_DIR" >&2
+    echo "Fetching the session's branches failed." >&2
+    archive_clone
     return 1
   fi
+  rm -rf "$WORK_DIR"
+  after="$(git -C "$PROJECT_DIR" for-each-ref --format='%(objectname) %(refname)' refs/remotes/sandbox/)"
   {
-    echo "Session branches are now in this checkout as sandbox/* (review, then merge what you want):"
+    echo "Session branches are now in this checkout as sandbox/* (uncommitted work: sandbox/session-uncommitted)."
     git -C "$PROJECT_DIR" for-each-ref --format='  %(refname:short) %(objectname:short) %(subject)' \
       refs/remotes/sandbox/ | printable
-    if [ "$CLEANUP" = 1 ]; then
-      echo "Removed this project's session clones (--cleanup)."
-    else
-      echo "The session's clone, with any uncommitted files, is at $WORK_DIR"
-      echo "Read files there with normal tools; do not run git inside it (its hooks and config are untrusted)."
-    fi
+    echo "Review with git log -p / git diff before checking out or merging. The session clone was deleted."
+    flag_risky_branches "$before" "$after"
   } >&2
 }
 
