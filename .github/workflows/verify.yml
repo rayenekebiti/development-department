@@ -16,8 +16,12 @@ jobs:
       - name: Check shell syntax
         run: bash -n install.sh sandbox/run.sh sandbox/entrypoint.sh
       - name: Compile Python
-        run: python3 -m compileall -q hooks improve tests
+        run: python3 -m compileall -q hooks improve tests optimize observer tools
       - name: Test hooks and verification
         run: python3 -m unittest discover -s tests -v
       - name: Test prompt improvement
         run: python3 -m unittest discover -s improve -v
+      - name: Test offline optimizer
+        run: python3 -m unittest discover -s optimize/tests -t . -v
+      - name: Test observer discovery
+        run: python3 -m unittest discover -s observer/discovery/tests -v

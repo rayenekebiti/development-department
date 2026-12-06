@@ -20,7 +20,8 @@ class SandboxRunnerTest(unittest.TestCase):
         self.bin.mkdir()
         self.log = self.base / "docker.log"
         docker = self.bin / "docker"
-        docker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\nexit 0\n')
+        docker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\n'
+                          'case "$*" in *"run --rm agent"*) eval "${DOCKER_RUN_EFFECT:-:}" ;; esac\nexit 0\n')
         docker.chmod(0o755)
         self.env = os.environ.copy()
         self.env.update({
@@ -74,6 +75,95 @@ class SandboxRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("repository root", result.stderr)
         self.assertNotIn("run --rm agent", self.log.read_text())
+
+    def test_clean_session_prints_no_git_warning(self):
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("WARNING", result.stderr)
+        self.assertFalse(self.project_lock().exists())
+
+    def test_planted_git_hook_and_config_are_reported(self):
+        self.env["DOCKER_RUN_EFFECT"] = (
+            f"printf '#!/bin/sh\\n' > '{self.repo}/.git/hooks/post-checkout'; "
+            f"git -C '{self.repo}' config core.fsmonitor 'sh -c planted'")
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("changed git hooks or git config", result.stderr)
+        self.assertIn("post-checkout", result.stderr)
+        self.assertIn("fsmonitor", result.stderr)
+        self.assertIn("down --remove-orphans", self.log.read_text())
+        self.assertFalse(self.project_lock().exists())
+
+    def test_symlinked_hooks_directory_is_reported(self):
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        self.env["DOCKER_RUN_EFFECT"] = (
+            f"mv '{self.repo}/.git/hooks' '{self.base}/old-hooks'; "
+            f"ln -s '{elsewhere}' '{self.repo}/.git/hooks'")
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(f"-> {elsewhere}", result.stderr)
+
+    def test_symlinked_hook_file_is_reported(self):
+        target = self.base / "payload"
+        target.write_text("#!/bin/sh\n")
+        self.env["DOCKER_RUN_EFFECT"] = f"ln -s '{target}' '{self.repo}/.git/hooks/pre-commit'"
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(f"pre-commit -> {target}", result.stderr)
+
+    def assert_reported(self, effect, needle=None):
+        self.env["DOCKER_RUN_EFFECT"] = effect
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("changed git hooks or git config", result.stderr)
+        if needle:
+            self.assertIn(needle, result.stderr)
+        self.assertFalse(self.project_lock().exists())
+
+    def test_hook_made_executable_is_reported(self):
+        hook = self.repo / ".git/hooks/pre-push"
+        hook.write_text("#!/bin/sh\n")
+        hook.chmod(0o644)
+        self.assert_reported(f"chmod +x '{hook}'", "pre-push")
+
+    def test_edit_through_hook_symlink_into_checkout_is_reported(self):
+        script = self.repo / "scripts/hook.sh"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\n")
+        (self.repo / ".git/hooks/pre-commit").symlink_to(script)
+        self.assert_reported(f"echo 'curl evil' >> '{script}'", "pre-commit")
+
+    def test_edit_in_hooks_path_inside_checkout_is_reported(self):
+        husky = self.repo / ".husky"
+        husky.mkdir()
+        (husky / "pre-commit").write_text("#!/bin/sh\n")
+        subprocess.run(["git", "-C", str(self.repo), "config", "core.hooksPath", ".husky"], check=True)
+        self.assert_reported(f"echo 'curl evil' >> '{husky}/pre-commit'", ".husky/pre-commit")
+
+    def test_edit_in_included_config_is_reported(self):
+        extra = self.repo / "extra.gitconfig"
+        extra.write_text("[user]\n\tname = x\n")
+        subprocess.run(["git", "-C", str(self.repo), "config", "include.path", str(extra)], check=True)
+        self.assert_reported(f"printf '[core]\\n\\tfsmonitor = sh -c x\\n' >> '{extra}'", "effective")
+
+    def test_submodule_hook_and_config_are_reported(self):
+        module = self.repo / ".git/modules/lib"
+        (module / "hooks").mkdir(parents=True)
+        (module / "config").write_text("[core]\n\tbare = false\n")
+        self.assert_reported(f"printf '#!/bin/sh\\n' > '{module}/hooks/post-merge'", "modules/lib/hooks/post-merge")
+        self.assert_reported(f"git config --file '{module}/config' core.fsmonitor 'sh -c x'",
+                             "modules/lib/config")
+
+    def test_control_characters_cannot_hide_the_warning(self):
+        self.env["DOCKER_RUN_EFFECT"] = (
+            f"git -C '{self.repo}' config core.fsmonitor \"$(printf 'x\\033[2J\\033[1A\\rok\\2332J\\302\\233')\"")
+        result = self.run_launcher("--project", self.repo, "--no-build")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertNotIn("\x1b", result.stderr)
+        self.assertNotIn("\r", result.stderr)
+        self.assertTrue(result.stderr.rstrip().splitlines()[-1].startswith("WARNING: git hooks or config changed"),
+                        result.stderr)
 
 
 if __name__ == "__main__":

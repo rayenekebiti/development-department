@@ -80,11 +80,20 @@ def key(cmd):  # "team_loop.py stop" -> same entry whatever the install path
     return (m.group(1), m.group(2).strip()) if m else (cmd, "")
 
 hooks = settings.setdefault("hooks", {})
-added = 0
+added = updated = 0
 for event, groups in snippet.items():
-    existing = {key(h.get("command", "")) for g in hooks.get(event, []) for h in g.get("hooks", [])}
+    existing = {}
+    for g in hooks.get(event, []):
+        for h in g.get("hooks", []):
+            existing.setdefault(key(h.get("command", "")), []).append(h)
     for group in groups:
         if all(key(h["command"]) in existing for h in group["hooks"]):
+            # Keep the user's entry, but raise timeouts that newer hooks need (e.g. evidence hashing).
+            for h in group["hooks"]:
+                for current in existing[key(h["command"])]:
+                    if "timeout" in h and current.get("timeout") != h["timeout"]:
+                        current["timeout"] = h["timeout"]
+                        updated += 1
             continue
         hooks.setdefault(event, []).append(group)
         added += 1
@@ -92,7 +101,7 @@ os.makedirs(os.path.dirname(settings_path), exist_ok=True)
 with open(settings_path, "w") as f:
     json.dump(settings, f, indent=2)
     f.write("\n")
-print(f"    added {added} hook group(s); existing ones left as they were")
+print(f"    added {added} hook group(s); updated {updated} timeout(s); other existing settings left as they were")
 PY
 
 echo "5/6 Ponytail off by default (feature-builder still preloads it)"
