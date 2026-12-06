@@ -24,13 +24,40 @@ The append sequence is the order in which concurrent probe processes acquired th
 python3 -m unittest discover -s observer/discovery/tests -v
 ```
 
-Tests use temporary directories and never invoke Claude or access the network.
+Tests use temporary directories and never invoke Claude or access the network. `tests/test_real_schema.py` uses synthetic payloads shaped like the fields observed in the controlled run; they are not real traces.
 
-## Step 2 diagnostics and correlation
+## Controlled run, diagnostics and correlation
 
-`launcher.py` runs the disposable fixture and records only fixed launcher stages, hook event names/counts, and sanitized startup-error categories. Set `CLAUDE_DISCOVERY_RUN_DIR` to an ignored per-attempt directory. Terminal text is inspected in memory for fixed patterns and is never persisted.
+`launcher.py` runs one controlled `team-lead` workflow headlessly (`claude -p`, stream-json):
 
-`correlate.py` reads a sanitized event JSONL file and writes sanitized JSON relationships. It pairs Pre/Post tool calls by session, agent, and tool-use ID; matches subagent lifecycle events by session and agent ID; and links delegations only through a parent tool-use ID or an allowlisted returned agent ID. Missing and duplicate matches remain `UNAVAILABLE` and `AMBIGUOUS`, respectively. Timestamps and append sequences never establish identity or causality.
+- it copies `fixture/` into a fresh, committed repository under
+  `~/development-department-observer-fixtures/<run-id>` (override with `CLAUDE_DISCOVERY_FIXTURE_PARENT`)
+  and adds this checkout's `agents/*.md` as project agents;
+- it loads only project settings plus a generated `--settings` file: the probe on every hook event and
+  the repository's `settings/settings-snippet.json` hooks and `worktree.baseRef`, unchanged;
+- it uses the existing Claude login in place (it never copies credentials) and drops inherited
+  `CLAUDE*` session variables so a launch from inside another Claude Code session starts fresh;
+- hook state goes to `TEAM_LOOP_STATE_DIR` / `CLAUDE_TEAM_EVIDENCE_DIR` beside the fixture, outside the
+  repository; permission prompts are denied (`--permission-prompts none`) and each invocation is capped
+  by `--max-budget-usd`, a timeout and an explicit `--allowedTools` list;
+- it sends the request, then one fixed plan-approval reply when the team lead's last line asks for the
+  user, at most three invocations in all.
+
+Run directories (`runs/<run-id>/`) hold only `run.json` (fixed stages, exit codes, counts, hashes,
+allowlisted init/result fields), `events.jsonl`, `correlations.json` and the generated settings.
+Model output, prompts, tool input/output and stderr text are read in memory and never written.
+
+```sh
+python3 -I observer/discovery/launcher.py
+```
+
+`correlate.py` reads a sanitized trace and writes relationships, unresolved items and a `summary` of
+counts. It pairs `PreToolUse` with `PostToolUse` or `PostToolUseFailure` by session, agent and tool-use
+ID; pairs one `SubagentStart` with every `SubagentStop` of the same session and agent ID (a blocked stop
+repeats); and links a delegation only through a parent tool-use ID or the `agentId` returned by the
+Agent tool. Missing, duplicate and unlinkable records stay `UNAVAILABLE` or `AMBIGUOUS` and are counted,
+as are malformed trace lines and `PermissionRequest` events (which carry no `tool_use_id`). Timestamps
+and append sequences never establish identity or causality.
 
 ```sh
 python3 -I observer/discovery/correlate.py observer/discovery/runs/<run>/events.jsonl \
@@ -39,4 +66,5 @@ python3 -I observer/discovery/correlate.py observer/discovery/runs/<run>/events.
 
 ## Controlled-run artifacts
 
-Generated files under `observer/discovery/runs/` are ignored by git. The controlled run uses project-only settings in a disposable fixture and a temporary `HOME`; it does not run `install.sh` or modify the developer's global Claude settings. The sanitized capability assessment is in `CONTROLLED_RUN.md`.
+Generated files under `observer/discovery/runs/` are ignored by git. The controlled run does not run
+`install.sh` or modify global Claude settings. The run record is in `CONTROLLED_RUN.md`.

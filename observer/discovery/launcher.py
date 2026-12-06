@@ -348,6 +348,8 @@ def main():
     # The team's evidence runner keeps command lines and output tails; keep that state with the
     # disposable fixture, outside the repository, so the run directory holds only sanitized files.
     state = fixture_parent / (run_id + "-hook-state")
+    state.mkdir(mode=0o700)
+    os.chmod(fixture_parent, 0o700)
     env.update({
         "CLAUDE_DISCOVERY_TRACE": str(trace),
         "TEAM_LOOP_STATE_DIR": str(state / "team-loop"),
