@@ -306,11 +306,30 @@ shared `/tmp/claude-<uid>` stays writable otherwise. `network.allowAllUnixSocket
 bubblewrap's seccomp step failed on this kernel (`apply-seccomp: write /proc/self/setgroups`) with the
 default socket filter, with or without `enableWeakerNestedSandbox`.
 
-*Command guard.* `command_guard.py` is a `PreToolUse(Bash)` hook in the generated settings. It rejects
-git options that write files or run programs (`--output`, `-o`, `-c`, `-C`, `--ext-diff`, `--no-index`,
-`--exec`, `--git-dir`, `--work-tree`, `--upload-pack`, `--no-verify`, and a few more) anywhere in a
-command that runs git, and `verification.py ... --cwd <path>` unless the path is inside the fixture
-(`OBSERVER_FIXTURE_ROOT`). Anything it cannot parse in a git command is denied.
+*Command guard.* `command_guard.py` is a `PreToolUse(Bash)` hook in the generated settings. An earlier
+version was a denylist of dangerous git options, parsed with `shlex.split`; a review found three ways
+past it, and the guard was rewritten:
+
+- **Allowlist, not denylist.** The token after `git` must be a known subcommand (so `-c`, `-C`,
+  `--git-dir` and every other global option are refused), and each later option must be listed for that
+  subcommand exactly. Git accepts abbreviated long options (`--out` is `--output`), so a denylist can
+  never be complete; the allowlist refuses the abbreviation because it is not listed. Subcommands not
+  listed (`config`, `reset`, `format-patch`, `grep`, `worktree add`, ...) are denied.
+- **Same parse as the shell for the cases that matter.** The command is tokenised with
+  `shlex.shlex(punctuation_chars=True)` and newlines count as `;`, so `echo x;git diff --out=/y`,
+  `a&&git ...`, `(git ...)` and a git call on a second line are all found. The check runs on tokens, not
+  on a `"git" in command` substring, so `g""it` is still a git call. Env assignments before git
+  (`GIT_EXTERNAL_DIFF=sh git diff`), `$`, backticks, `{` (brace expansion) and a leading `~` in git
+  arguments are refused, as is command substitution anywhere in a command that runs git or the evidence
+  runner. A git command that cannot be parsed is denied.
+- **`--cwd` must be a plain absolute path inside the fixture.** `$HOME`, `~`, `$(...)`, backticks and
+  relative paths are refused instead of being expanded by the hook (the shell expands them differently);
+  argparse's abbreviations (`--c`, `--cw`) and `--cwd=<path>` are checked too. The runner itself still
+  accepts any `--cwd`; making `verification.py` enforce a root would be stronger and was not done here.
+
+Not covered by the guard: git inside a quoted string run by another program (`sh -c "git ..."`). The
+exact-command allowlist refuses `sh`, and the Bash sandbox is what holds if that were wrong. The guard
+is a second layer, not the boundary.
 
 **Checked live on 2026-12-07** (Claude Code 2.1.332, `haiku`, a canary file under the real `HOME`, about
 $0.01 per run). The test file `test_zz_escape.py` in a copy of the fixture tried each escape from inside
