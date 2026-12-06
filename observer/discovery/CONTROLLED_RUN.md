@@ -220,6 +220,46 @@ The observer tests already run in CI (`.github/workflows/verify.yml`, step "Test
 - Claude Code itself still writes its normal session transcripts under `~/.claude/projects/`; the
   observer neither creates nor copies them.
 
+### Addendum: per-delegation usage (`run-20261206T131938Z-5ac51330`)
+
+The probe now keeps, for `Agent` results only, the numbers `totalTokens`, `totalDurationMs`,
+`totalToolUseCount` and the numeric fields of `usage` (plus `usage` key names/types); the correlator
+reports one `delegations` entry per Agent call. Verified with one more real run:
+
+| | |
+|---|---|
+| Source | `2e10ecc5f6c246bb8c79031e1b6887389b0b149d`, clean; installed hooks all match the repository |
+| Agent definitions | as on `main` before #14 (agents sha256 `027cf7d3…9025ede`); #14 later changed the team-lead, frontend-ux and auth-payments models, so this run says nothing about the new model mix |
+| Start / end (UTC) | 2026-12-06T13:19:38 / 2026-12-06T13:32:19 |
+| Invocations | request: exit 0, 85 s, $0.37, plan checkpoint; fixed approval: exit 0, 676 s, $6.12, marker VERIFIED |
+| Fixture result | `feature/coupons` = `7321e0e` (fixture `main` untouched, no remote); `final` evidence record on `7321e0e`; 6 commits including review fix rounds |
+| Trace | 489 events, all accepted, sha256 `0b51a80c43a773bd1cd4845b225fdf271bbc43b5280ce21ff0b39cdc7112bc4d` |
+| Tool pairs / unmatched pre | 179 (9 failures) / 13, with 13 unlinkable PermissionRequests |
+| Subagent lifecycles / repeated stops | 16 / 4 |
+| Delegations linked | 16 / 16 by returned `agentId` |
+| Delegation usage | 5 REPORTED, 11 UNAVAILABLE |
+
+Findings:
+
+- Usage is reported only when the Agent call returns a completed result. The 11 UNAVAILABLE calls
+  returned the background-launch shape (`isAsync`, `status`, `outputFile`) with no numeric totals; no
+  other hook payload carries a subagent's usage, so those agents' token use cannot be observed from
+  hooks.
+- In all 5 REPORTED results, `totalTokens` equals `input_tokens + cache_creation_input_tokens +
+  cache_read_input_tokens + output_tokens` of `usage` (e.g. 2 + 349 + 25,139 + 307 = 25,797 for a
+  feature-builder call that used 11 tools). This indicates both describe the subagent's **last model
+  call** (its final context size), not cumulative spend. Inference from the observed equality; the field
+  semantics are not documented here. **Do not treat these numbers as per-agent cost.**
+- The `usage` object also contains `output_tokens_details`, `server_tool_use`, `cache_creation`,
+  `iterations` (objects/array), and `service_tier`, `inference_geo`, `speed` (strings, dropped) and
+  `fallback_credit` (null).
+- Per-run cost remains available only at session level, from the stream-json `result` message in
+  `run.json`.
+
+Consequence: hook data alone cannot attribute cumulative tokens or cost to individual agents. That needs
+another source (for example the result's own per-model usage, if the CLI reports it), which is not
+evaluated here.
+
 ### Limitations and unknowns
 
 - **Sandbox:** the Docker container boundary was not used because Docker is not installed. The run is a
