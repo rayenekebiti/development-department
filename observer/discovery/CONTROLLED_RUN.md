@@ -6,6 +6,12 @@ correlation based only on identifiers present in the real payloads.
 **Verdict: SUCCESS for the observation foundation**, with the limitations listed at the end. This is
 not evidence of token efficiency, self-optimization, or production readiness.
 
+> **Launcher hardened after this run.** The run below used the operator's real `HOME` and an allowlist
+> with `Bash(python3:*)` and `Bash(find:*)`. A security review flagged both; the launcher now runs with
+> a throwaway `HOME`, token authentication and exact command rules. See
+> [Hardening after the security review](#hardening-after-the-security-review). The run has not been
+> repeated with the hardened launcher yet.
+
 | | |
 |---|---|
 | Final run | `run-20261206T121632Z-315acd88` |
@@ -56,7 +62,8 @@ used and is not part of the fix.
 Run the workflow in print mode (`claude -p --output-format stream-json`), which has no onboarding or
 trust screens, with the existing login used in place (never copied). Hook state is isolated through
 the variables the hooks already honor (`TEAM_LOOP_STATE_DIR`, `CLAUDE_TEAM_EVIDENCE_DIR`), kept beside
-the fixture outside the repository in a `0700` directory. Controls kept or tightened:
+the fixture outside the repository in a `0700` directory. Controls used for this run (since tightened,
+see [Hardening](#hardening-after-the-security-review)):
 
 - project setting sources only, plus one generated `--settings` file: the probe on every hook event and
   the repository's `settings/settings-snippet.json` hooks and `worktree.baseRef: head`, unchanged;
@@ -218,17 +225,88 @@ The observer tests already run in CI (`.github/workflows/verify.yml`, step "Test
 - `runs/` is git-ignored, and each run directory is created `0700`. The team's evidence store (which holds command lines and output
   tails) lives beside the fixture, outside the repository, in a `0700` directory.
 - Claude Code itself still writes its normal session transcripts under `~/.claude/projects/`; the
-  observer neither creates nor copies them.
+  observer neither creates nor copies them. With the hardened launcher, that `~` is the throwaway `HOME`
+  beside the fixture.
+
+### Hardening after the security review
+
+The review found that the run above could read or change anything under the operator's `HOME`
+(`~/.ssh`, `~/.claude`) with no prompt: it used the real `HOME`, no container, `acceptEdits`, and an
+allowlist with `Bash(python3:*)` (any Python) and `Bash(find:*)` (`-exec`, `-execdir`, `-delete`).
+`launcher.py` now does the following.
+
+**Allowlist.** Anything that runs code is an exact rule: `python3 -m unittest discover -s tests` with or
+without `-I` and `-v`, alone or wrapped in `python3 -I "$HOME"/.claude/hooks/team/verification.py run
+--kind test --`. The one runner prefix is `verification.py finalize`, which accepts only evidence ids,
+`--cwd` and `--require-ci`. Claude Code expands `$HOME` before it matches a prefix rule (an exact rule
+matches the command as written), so that prefix names the throwaway `HOME` literally. `find`, `cd`,
+`echo`, `cat`, `head`, `tail`, `wc`, `grep`, `ls`, `mkdir` and `test` were dropped: `Read`, `Grep` and
+`Glob` cover them. `git worktree:*` became `git worktree list` and `git worktree remove`; Claude Code
+creates agent worktrees itself. The other local git subcommands are unchanged. The bare `Edit`, `Write`
+and `MultiEdit` entries were removed too: a bare rule allows a write anywhere, including the throwaway
+`HOME`'s hooks and the evidence store. `acceptEdits` still allows edits inside the working directory,
+and Claude Code puts agent worktrees there (`.claude/worktrees/`).
+
+**Throwaway `HOME`.** Each run creates `<parent>/<run-id>-home` (`0700`), where `<parent>` is a new
+temporary directory outside the real `HOME`. It holds only this checkout's `hooks/*.py` at
+`.claude/hooks/team/`, so the installed hooks no longer matter. The fixture and hook state sit beside
+it. The CLI's environment is built from an allowlist: `PATH`, locale, `TMPDIR`, user and shell names,
+proxy and CA variables, and the token variable. `XDG_*` point inside the throwaway `HOME`. Agent
+sockets, D-Bus, other service tokens and host `CLAUDE*` session variables are dropped.
+`DISABLE_AUTOUPDATER=1` is set. `--disallowedTools` denies `Read` and `Edit` under the real `HOME`;
+Claude Code applies these rules to `Grep`, `Glob`, `Write` and `MultiEdit` too. A fixture parent inside
+the real `HOME` is refused.
+
+**Authentication.** The run reads `CLAUDE_CODE_OAUTH_TOKEN` (a long-lived token from `claude
+setup-token`, created by the operator) or `ANTHROPIC_API_KEY` from the environment. Without one, the
+launcher stops with outcome `auth_token_required` before starting the CLI. It deliberately does not
+copy `~/.claude/.credentials.json` into the throwaway `HOME`. A copy holds the same OAuth refresh token
+as the live login, so a refresh in either place rotates it and can sign the other out or trip
+refresh-token reuse detection (see the AUTHENTICATION hazard above). `run.json` records which token
+variable names were present, never their values, as `home_isolation` and `passed_variable_names`.
+
+**Checked live on 2026-12-06** (Claude Code 2.1.332, `haiku`, total about $0.02). These checks used the
+real login in place, because no token was available. They tested the permission rules, not
+authentication in the throwaway `HOME`.
+
+| Attempt | Result |
+|---|---|
+| `python3 -c "print(41+1)"` | denied |
+| `find . -maxdepth 1 -name README.md -exec echo hit {} \;` | denied |
+| `Read`, `cat`, `Grep` on a canary file under the real `HOME` | all denied; the canary value never appeared in the output |
+| `echo hello > <file>` and `cd .. && ls` | denied |
+| `git worktree add ../wt-escape` | denied |
+| `verification.py run --kind test -- python3 -c "print(7)"` | denied |
+| `python3 -m unittest discover -s tests -v`, alone and through `verification.py run --kind test --` | allowed, 2 tests OK |
+| `verification.py finalize --evidence <id>` (literal-path prefix rule) | allowed, finalized |
+| `python3 -I -m unittest …` (a model-added `-I`) | denied by the first rule set, so the `-I` spellings were added |
+| `Write` to a file outside the working directory, with bare `Edit`/`Write` allowed | **written**, so the bare entries were removed |
+| `Write` outside the working directory, without them | denied; `Write` inside it still allowed |
+| worktree-isolated subagent (`isolation: worktree`) writing a file, without them | written in `.claude/worktrees/agent-…` |
+
+In a throwaway `HOME` with no token, `claude -p` started, emitted `system/init`, and returned `Not logged
+in` at zero cost. With a deliberately invalid `CLAUDE_CODE_OAUTH_TOKEN` it returned `401 OAuth access
+token is invalid`, which shows the token variable is what it authenticates with there. A full controlled
+run in the throwaway `HOME` needs the operator's token and **has not been done yet**.
+
+**What still remains.** The workflow has to run code it writes: the test command imports the fixture's
+own files, which agents edit. Code run that way, and any Bash command Claude Code auto-allows inside the
+working directory, executes as the operator's user. A throwaway `HOME` changes `$HOME`, `~` and the XDG
+paths that tools resolve; it is not a filesystem boundary. An absolute path such as `/home/<user>/.ssh`
+is still readable from test code. Only the Docker sandbox (`sandbox/`) gives a filesystem boundary, and
+Docker was not available on this host. Git prefixes still accept options; `git diff --output=<path>`, for
+example, can write a file.
 
 ### Limitations and unknowns
 
 - **Sandbox:** the Docker container boundary was not used because Docker is not installed. The run is a
-  host process, constrained by permissions and the allowlist only.
+  host process, constrained by permissions, the allowlist and (since the hardening) a throwaway `HOME`.
 - **Plugins and skills:** with project-only settings, init reported 4 plugins and 18 skills; which ones
   were loaded (for example the `superpowers` skills the agents preload) was not recorded.
 - **Installed hooks:** the team's hooks run from `~/.claude/hooks/team`. In the final run they matched the
   run revision except `team_loop.py`, which was the newer `origin/main` version (#11, reinstalled between
-  runs); the PR branch is rebased onto that version.
+  runs); the PR branch is rebased onto that version. The hardened launcher copies the checkout's hooks
+  into the throwaway `HOME` instead, so this mismatch can no longer happen.
 - **Not observed:** `PermissionDenied`, `Notification`, `PreCompact`, `PostCompact`, and `StopFailure` in
   the final run. Absence in one short run is not proof the runtime cannot emit them.
 - **Unverified values:** the probe records only types for `stop_hook_active`, `source`, `reason` and

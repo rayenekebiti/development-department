@@ -3,8 +3,15 @@
 
 The earlier launcher drove the interactive terminal UI under a temporary HOME. A fresh config
 directory shows first-run onboarding and login screens before any session exists, so no hook ever
-ran. This launcher uses print mode instead: no onboarding or trust screens, the existing login is
-used in place (never copied), and hook state is isolated with the variables the hooks already honor.
+ran. This launcher uses print mode instead: no onboarding or trust screens, and hook state is isolated
+with the variables the hooks already honor.
+
+The run gets a throwaway HOME holding only this checkout's hooks, a minimal allowlisted environment,
+permission rules that deny the file tools access to the real HOME, and no file-edit rule beyond what
+acceptEdits allows in the working directory. It authenticates with a long-lived token
+from the environment (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, or ANTHROPIC_API_KEY). The
+operator's OAuth login file is never read or copied: a copied refresh token can rotate underneath the
+real session. Without a token variable the launcher stops before starting the CLI.
 
 Only fixed categories, identifiers, counts and hashes are persisted. Model output, prompts, tool
 input/output and stderr text are inspected in memory and discarded.
@@ -20,6 +27,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -28,7 +36,6 @@ ROOT = DISCOVERY.parents[1]
 FIXTURE_TEMPLATE = DISCOVERY / "fixture"
 FIXTURE_ID = "coupon-order-v1"
 WORKFLOW_ID = "team-lead-full"
-INSTALLED_HOOKS = Path.home() / ".claude" / "hooks" / "team"
 PROMPT = """Implement deterministic coupon support in this tiny Python repository.
 
 Required workflow:
@@ -60,14 +67,43 @@ PROBE_EVENTS = (
     "PostToolUse", "PostToolUseFailure", "PermissionDenied", "Notification", "SubagentStart",
     "SubagentStop", "Stop", "StopFailure", "PreCompact", "PostCompact", "SessionEnd",
 )
-ALLOWED_TOOLS = (
-    "Agent,Read,Grep,Glob,Edit,Write,MultiEdit,AskUserQuestion,"
-    "Bash(python3:*),Bash(git status:*),Bash(git diff:*),Bash(git show:*),Bash(git log:*),"
-    "Bash(git ls-files:*),Bash(git rev-parse:*),Bash(git merge-base:*),Bash(git branch:*),"
-    "Bash(git checkout:*),Bash(git switch:*),Bash(git add:*),Bash(git commit:*),"
-    "Bash(git cherry-pick:*),Bash(git worktree:*),Bash(ls:*),Bash(pwd:*),Bash(mkdir:*),"
-    "Bash(cat:*),Bash(find:*),Bash(cd:*),Bash(echo:*),Bash(head:*),Bash(tail:*),Bash(wc:*),"
-    "Bash(grep:*),Bash(test:*)"
+TEST_COMMAND = "python3 -m unittest discover -s tests -v"
+# The fixture's test command as models actually spell it; each is an exact rule, never a prefix.
+TEST_COMMANDS = (TEST_COMMAND, "python3 -m unittest discover -s tests",
+                 "python3 -I -m unittest discover -s tests -v", "python3 -I -m unittest discover -s tests")
+EVIDENCE_RUNNER = 'python3 -I "$HOME"/.claude/hooks/team/verification.py'
+GIT_RULES = (
+    "git status:*", "git diff:*", "git show:*", "git log:*", "git ls-files:*", "git rev-parse:*",
+    "git merge-base:*", "git branch:*", "git checkout:*", "git switch:*", "git add:*", "git commit:*",
+    "git cherry-pick:*", "git worktree list:*", "git worktree remove:*",
+)
+
+
+def bash_rules(home):
+    """Exact commands for anything that runs code: the fixture's test command, alone or wrapped in the
+    team's evidence runner. No interpreter, find, cd, echo or shell-utility prefixes; Read, Grep and
+    Glob cover inspection. `finalize` takes only evidence ids, --cwd and --require-ci, so it is the one
+    runner prefix. Claude Code expands $HOME before matching a prefix rule (an exact rule matches the
+    command as written), so that prefix names the throwaway HOME literally."""
+    return (
+        *TEST_COMMANDS,
+        *(f"{EVIDENCE_RUNNER} run --kind test -- {command}" for command in TEST_COMMANDS),
+        f"python3 -I {home}/.claude/hooks/team/verification.py finalize:*",
+        *GIT_RULES, "pwd",
+    )
+
+
+def allowed_tools(home):
+    """No bare Edit/Write/MultiEdit: those would allow writes anywhere (the throwaway HOME's hooks, the
+    evidence store, /tmp). acceptEdits already allows edits inside the working directory."""
+    return ",".join(["Agent", "Read", "Grep", "Glob", "AskUserQuestion"]
+                    + [f"Bash({rule})" for rule in bash_rules(home)])
+# Variables passed to the CLI; everything else (agent sockets, keyring bus, tokens for other services,
+# XDG paths into the real HOME, host Claude Code session variables) is dropped.
+PASSED_VARIABLES = (
+    "PATH", "LANG", "LANGUAGE", "TZ", "TERM", "TMPDIR", "USER", "LOGNAME", "SHELL",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
 )
 STATUS_LINE = re.compile(r"STATUS:\s*\**\s*(VERIFIED|IN PROGRESS|NEEDS YOU|BLOCKED)\b", re.I)
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
@@ -218,6 +254,48 @@ def observer_settings():
     return {"worktree": snippet["worktree"], "hooks": hooks}
 
 
+def real_home():
+    return Path(os.path.expanduser("~")).resolve()
+
+
+def within(path, parent):
+    path, parent = Path(path).resolve(), Path(parent).resolve()
+    return path == parent or parent in path.parents
+
+
+def denied_tools(home):
+    """Deny the file tools access to the operator's HOME; Read rules also cover Grep and Glob."""
+    absolute = "/" + str(home).lstrip("/")
+    return ",".join(f"{tool}(/{absolute}/**)" for tool in ("Read", "Edit"))
+
+
+def prepare_home(path, hooks=ROOT / "hooks"):
+    """A throwaway HOME holding only this checkout's hooks at their installed path."""
+    target = path / ".claude" / "hooks" / "team"
+    path.mkdir(mode=0o700)
+    target.mkdir(parents=True)
+    for source in sorted(Path(hooks).glob("*.py")):
+        shutil.copy2(source, target / source.name)
+    return path
+
+
+def launch_env(source, home, extra):
+    """The CLI's environment: allowlisted names, the token variables, and HOME/XDG in the throwaway HOME."""
+    env = {key: value for key, value in source.items()
+           if key in PASSED_VARIABLES or key in AUTH_VARIABLES or key.startswith("LC_")}
+    env.update({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "DISABLE_AUTOUPDATER": "1",
+        "NO_COLOR": "1",
+    })
+    env.update(extra)
+    return env
+
+
 def git(*args, cwd=ROOT):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
 
@@ -275,8 +353,8 @@ def main():
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"run-{stamp}-{uuid.uuid4().hex[:8]}"
     run_dir = Path(os.environ.get("CLAUDE_DISCOVERY_RUN_DIR", DISCOVERY / "runs" / run_id))
-    fixture_parent = Path(os.environ.get("CLAUDE_DISCOVERY_FIXTURE_PARENT",
-                                         Path.home() / "development-department-observer-fixtures"))
+    home = real_home()
+    claude = shutil.which("claude") or "claude"
     run_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(run_dir, 0o700)
     trace = run_dir / "events.jsonl"
@@ -298,18 +376,20 @@ def main():
             "launcher_sha256": sha256_file(Path(__file__)),
             "agents_sha256": sha256_tree(ROOT / "agents"),
             "fixture_template_sha256": sha256_tree(FIXTURE_TEMPLATE),
-            "installed_hooks_match_repository": {
-                path.name: (INSTALLED_HOOKS / path.name).is_file()
-                and sha256_file(INSTALLED_HOOKS / path.name) == sha256_file(path)
-                for path in sorted((ROOT / "hooks").glob("*.py"))
-            },
+            "hooks_source": "this checkout's hooks/*.py, copied into the throwaway HOME",
+            "hooks_sha256": sha256_tree(ROOT / "hooks"),
             "setting_sources": "project", "permission_mode": "acceptEdits",
             "permission_prompts": "none", "max_budget_usd_per_invocation": BUDGET_USD,
+            "allowed_tools": allowed_tools("<throwaway HOME>").split(","),
+            "denied_tools": ["Read(<real HOME>/**)", "Edit(<real HOME>/**)"],
         },
         "environment": {
             "os": platform.system(), "kernel": platform.release(), "python": platform.python_version(),
-            "claude": version(["claude", "--version"]), "git": version(["git", "--version"]),
-            "home_isolation": "real HOME; hook state isolated with TEAM_LOOP_STATE_DIR and CLAUDE_TEAM_EVIDENCE_DIR",
+            "claude": version([claude, "--version"]), "git": version(["git", "--version"]),
+            "home_isolation": ("throwaway HOME holding only the repository hooks; allowlisted environment "
+                               "with XDG paths inside it; file tools denied the real HOME; token "
+                               "authentication from the environment, real login never read or copied; "
+                               "hook state in TEAM_LOOP_STATE_DIR and CLAUDE_TEAM_EVIDENCE_DIR"),
             "auth_variables_present": [name for name in AUTH_VARIABLES if os.environ.get(name)],
             "container_sandbox": "not used",
         },
@@ -326,8 +406,25 @@ def main():
             status["stages"].append(stage)
         save()
 
+    def stop(outcome, category, message):
+        status.update(outcome=outcome, failure_category=category, finished_at=time.time())
+        save()
+        print(message, file=sys.stderr)
+        print(json.dumps({"run_id": run_id, "outcome": outcome}))
+        return 1
+
+    if not status["environment"]["auth_variables_present"]:
+        return stop("auth_token_required", "AUTHENTICATION",
+                    "Set CLAUDE_CODE_OAUTH_TOKEN (create it with `claude setup-token`) or ANTHROPIC_API_KEY. "
+                    "The run uses a throwaway HOME and never reads or copies the operator's login.")
+    fixture_parent = Path(os.environ.get("CLAUDE_DISCOVERY_FIXTURE_PARENT") or tempfile.mkdtemp(
+        prefix="development-department-observer-"))
+    if within(fixture_parent, home):
+        return stop("fixture_parent_inside_home", "CONFIGURATION",
+                    "The fixture must live outside HOME: the run's file tools are denied the real HOME.")
+    fixture_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(fixture_parent, 0o700)
     fixture = fixture_parent / run_id
-    fixture_parent.mkdir(parents=True, exist_ok=True)
     try:
         status["fixture"] = {"path": str(fixture), "base_commit": prepare_fixture(fixture),
                              "hook_state_path": str(fixture_parent / (run_id + "-hook-state"))}
@@ -340,29 +437,29 @@ def main():
         return 1
     mark("fixture_prepared")
 
-    # A launcher started from inside another Claude Code session inherits that host's session,
-    # effort and messaging variables; the controlled CLI must start like a fresh terminal session.
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("CLAUDE") or key in AUTH_VARIABLES}
-    status["environment"]["inherited_claude_session_variables_removed"] = len(os.environ) - len(env)
     # The team's evidence runner keeps command lines and output tails; keep that state with the
     # disposable fixture, outside the repository, so the run directory holds only sanitized files.
     state = fixture_parent / (run_id + "-hook-state")
     state.mkdir(mode=0o700)
-    os.chmod(fixture_parent, 0o700)
-    env.update({
+    throwaway_home = prepare_home(fixture_parent / (run_id + "-home"))
+    status["fixture"]["home_path"] = str(throwaway_home)
+    # Built from an allowlist: a launcher started inside another Claude Code session would otherwise
+    # pass on that host's session variables, and any shell passes agent sockets and XDG paths.
+    env = launch_env(os.environ, throwaway_home, {
         "CLAUDE_DISCOVERY_TRACE": str(trace),
         "TEAM_LOOP_STATE_DIR": str(state / "team-loop"),
         "CLAUDE_TEAM_EVIDENCE_DIR": str(state / "verification"),
-        "NO_COLOR": "1",
     })
+    status["environment"]["passed_variable_names"] = sorted(env)
+    status["environment"]["inherited_variables_dropped"] = len(set(os.environ) - set(env))
     session_id = str(uuid.uuid4())
     status["session_id"] = session_id
     base = [
-        "claude", "-p", "--agent", "team-lead", "--setting-sources", "project",
+        claude, "-p", "--agent", "team-lead", "--setting-sources", "project",
         "--settings", str(settings_path), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
         "--permission-mode", "acceptEdits", "--permission-prompts", "none",
-        "--allowedTools", ALLOWED_TOOLS, "--max-budget-usd", BUDGET_USD,
+        "--allowedTools", allowed_tools(throwaway_home), "--disallowedTools", denied_tools(home),
+        "--max-budget-usd", BUDGET_USD,
         "--output-format", "stream-json", "--verbose",
     ]
     prompt = PROMPT
