@@ -11,8 +11,8 @@ For each task, compare two isolated runs starting from the same commit:
 - **Baseline:** one Claude Code session with the smallest suitable model and no team-lead.
 - **Team:** `team-lead` with the same task, acceptance criteria, tools, sandbox, and time ceiling.
 
-Use a fresh isolated checkout and a fresh session for every run: a new worktree on the host, or a fresh
-standalone full clone for the container launcher (linked worktrees point outside the container mount).
+Use a fresh isolated checkout and a fresh session for every run: a new worktree on the host, or the
+container launcher, which gives every session its own fresh clone.
 Do not give either arm the other's answer. Disable prompt self-improvement while evaluating. Keep the task
 set fixed, include small fixes as well
 as features, and publish failed or abandoned runs rather than selecting successes.
