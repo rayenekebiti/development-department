@@ -337,6 +337,12 @@ past it, and the guard was rewritten:
   that starts a word (after whitespace, `;`, `&`, `|`, `(`, `)`, `<`, `>` or the start of the command) is
   refused in every command, since the hidden text could also hide the word `git`. `HEAD#1` and a quoted
   `"#1 fix"` still pass; a commit message cannot contain ` #`.
+- **Words the shell builds that shlex does not see as `git`.** `g$'it'` (ANSI-C quoting), `$'\x67it'`,
+  `a=gi; b=t; $a$b diff --output=/x` and `/usr/bin/gi[t]` all run git, and none of them contains `git` as
+  the parser reads it, so the guard would not have checked them. In every command, with or without the
+  word `git`, any `$` other than `$HOME` (the evidence-runner path) and any backtick is refused, and the
+  command word, also after wrappers such as `env` or `command`, cannot contain `*?[{`. A commit message
+  therefore cannot contain `$`.
 - **`--cwd` must be a plain absolute path inside the fixture.** `$HOME`, `~`, `$(...)`, backticks and
   relative paths are refused instead of being expanded by the hook (the shell expands them differently);
   argparse's abbreviations (`--c`, `--cw`) and `--cwd=<path>` are checked too. The runner itself still

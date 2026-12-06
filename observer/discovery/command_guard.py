@@ -17,7 +17,9 @@ rejected (the shell, not this hook, would decide what they mean; an expanded glo
 A backslash-newline (bash joins those lines, shlex does not), a carriage return or another control
 character anywhere in a command is rejected, as is a `#` that starts a word (bash treats the rest of the
 line as a comment, shlex does not, so a comment could hide a git call from this check), and extended
-globs or process substitution (`@(..)`, `<(..)`). A command it cannot parse and that mentions git or the
+globs or process substitution (`@(..)`, `<(..)`). In every command, `$` (except `$HOME`) and backticks
+are rejected, because `g$'it'`, `$'\x67it'` and `a=gi; b=t; $a$b` name git without shlex seeing it, and
+a command word with glob or brace characters (`/usr/bin/gi[t]`) is rejected for the same reason. A command it cannot parse and that mentions git or the
 runner is rejected.
 The check runs on the parsed tokens, so a spelling such as g""it is still a git call.
 Not covered, because the exact-command allowlist already refuses them: git inside a quoted `sh -c`
@@ -89,6 +91,14 @@ EXTGLOB = re.compile(r"[^\s;&|()]\(|[<>]\(")
 # `git status #'` + newline + `git diff --output=/x #'` is two commands to bash and one quoted word to
 # shlex. Refused in every command, since the hidden text could also hide the word `git` itself.
 COMMENT = re.compile(r"(?:^|[\s;&|()<>])#")
+# Anything that makes the shell build a word differently from shlex hides a git call from the checks
+# below: `g$'it'` (ANSI-C quoting), `$'\x67it'`, `$"git"`, `a=gi; b=t; $a$b diff --output=/x`. The only
+# `$` allowed anywhere is `$HOME` (the evidence-runner path); backticks are refused outright.
+DOLLAR = re.compile(r"\$(?!HOME(?![A-Za-z0-9_]))|`")
+# The command word itself cannot be a glob or brace pattern (`/usr/bin/gi[t]`, `gi{t,}`, `gi?`): its
+# spelling would not contain `git` although the shell runs it. Also checked after common wrappers.
+WRAPPERS = frozenset({"env", "command", "exec", "builtin", "time", "nice", "nohup", "xargs", "sudo", "stdbuf",
+                      "timeout", "setsid", "!"})
 UNPARSEABLE = re.compile(r"\\[\r\n]|[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -174,11 +184,20 @@ def reason(command, root):
         return "line continuations and control characters are not allowed in a command"
     if COMMENT.search(command):
         return "shell comments (a word starting with #) are not allowed in a command"
+    if DOLLAR.search(command):
+        return "variables, ANSI-C quoting and command substitution ($, backticks) are not allowed in a command"
     mentioned = "git" in command or RUNNER in command
     try:
         parsed = list(segments(tokenize(command)))
     except ValueError:
         return "command could not be parsed" if mentioned else None
+    for segment in parsed:
+        for token in segment:
+            if ASSIGNMENT.match(token) or token in WRAPPERS or token.startswith("-"):
+                continue
+            if any(mark in token for mark in ("*", "?", "[", "{")):
+                return "the command word cannot contain glob or brace characters"
+            break
     named = {Path(token).name for segment in parsed for token in segment}
     if not (mentioned or named & {"git", RUNNER}):
         return None
