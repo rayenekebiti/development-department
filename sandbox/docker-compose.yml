@@ -60,7 +60,8 @@ services:
       TEAM_LOOP_MAX_MINUTES: ${TEAM_LOOP_MAX_MINUTES:-60}
       TEAM_REQUIRE_CI: ${TEAM_REQUIRE_CI:-0}
     volumes:
-      - ${PROJECT_DIR:-..}:/work:rw
+      # A fresh clone made by run.sh, never the operator's checkout.
+      - ${WORK_DIR:?run.sh sets WORK_DIR}:/work:rw
       - agent-home:/home/node
     tmpfs:
       - /tmp:size=1g,mode=1777
