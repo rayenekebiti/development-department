@@ -322,6 +322,12 @@ past it, and the guard was rewritten:
   (`GIT_EXTERNAL_DIFF=sh git diff`), `$`, backticks, `{` (brace expansion) and a leading `~` in git
   arguments are refused, as is command substitution anywhere in a command that runs git or the evidence
   runner. A git command that cannot be parsed is denied.
+- **Two more differentials, found by the next review.** Bash joins `\<newline>` lines before parsing
+  (`--out\<newline>put=/x` is `--output=/x`) and shlex does not, so a command with a backslash-newline,
+  a carriage return or any other control character is refused. And an unquoted glob expands in the shell
+  into file names: the agent can create a file called `--output=/x`, so `git diff *` would pass it as an
+  option. Glob characters (`*?[`) are therefore refused in git arguments and in `--cwd`; shlex drops
+  quotes, so this also refuses `*`, `?` and `[` inside a commit message.
 - **`--cwd` must be a plain absolute path inside the fixture.** `$HOME`, `~`, `$(...)`, backticks and
   relative paths are refused instead of being expanded by the hook (the shell expands them differently);
   argparse's abbreviations (`--c`, `--cw`) and `--cwd=<path>` are checked too. The runner itself still

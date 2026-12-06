@@ -12,8 +12,11 @@ appears in the command, must use a known subcommand and only options listed for 
 Parsing: the command is split with shlex using punctuation characters, so `;`, `&&`, `|`, `(`, `)`,
 redirections and newlines end a segment even with no spaces around them. Within a segment, a token
 whose basename is `git` starts an invocation; env assignments before it, command or process
-substitution, and `$`, backticks, `{` or a leading `~` in its arguments are rejected (the shell, not this hook, would
-decide what they mean). A command it cannot parse and that mentions git or the runner is rejected.
+substitution, and `$`, backticks, `{`, glob characters (`*?[`) or a leading `~` in its arguments are
+rejected (the shell, not this hook, would decide what they mean; an expanded glob can produce an option).
+A backslash-newline (bash joins those lines, shlex does not), a carriage return or another control
+character anywhere in a command is rejected. A command it cannot parse and that mentions git or the
+runner is rejected.
 The check runs on the parsed tokens, so a spelling such as g""it is still a git call.
 Not covered, because the exact-command allowlist already refuses them: git inside a quoted `sh -c`
 string. Quoted tokens that equal `git` (a commit message that is just "git") are treated as a call.
@@ -69,7 +72,13 @@ WORKTREE_SUBCOMMANDS = frozenset({"list", "remove"})
 NUMERIC_OPTION = re.compile(r"^-(?:[nU])?\d+$")  # -5, -n5, -U3
 OPERATORS = re.compile(r"^[;&|<>()]+$")
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-EXPANSION = ("$", "`", "{")  # variables, substitution, brace expansion (`--out{put,}=x` is `--output=x`)
+# variables, substitution, brace expansion (`--out{put,}=x` is `--output=x`) and globs: shlex drops the
+# quotes, so a quoted `*` looks the same as one the shell would expand into file names, and `git diff *`
+# would pass a file called `--output=/x` as an option. Commit messages therefore cannot contain `*?[`.
+EXPANSION = ("$", "`", "{", "*", "?", "[")
+# bash joins `\<newline>` lines before parsing and splits words on space, tab and newline only; shlex
+# does neither, so these are refused outright instead of being parsed two ways.
+UNPARSEABLE = re.compile(r"\\[\r\n]|[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def tokenize(command):
@@ -150,7 +159,9 @@ def check_runner(segment, root):
 
 
 def reason(command, root):
-    mentioned = "git" in command or RUNNER in command
+    if UNPARSEABLE.search(command):
+        return "line continuations and control characters are not allowed in a command"
+    mentioned ="git" in command or RUNNER in command
     try:
         parsed = list(segments(tokenize(command)))
     except ValueError:
