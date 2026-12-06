@@ -15,7 +15,9 @@ whose basename is `git` starts an invocation; env assignments before it, command
 substitution, and `$`, backticks, `{`, glob characters (`*?[`) or a leading `~` in its arguments are
 rejected (the shell, not this hook, would decide what they mean; an expanded glob can produce an option).
 A backslash-newline (bash joins those lines, shlex does not), a carriage return or another control
-character anywhere in a command is rejected. A command it cannot parse and that mentions git or the
+character anywhere in a command is rejected, as is a `#` that starts a word (bash treats the rest of the
+line as a comment, shlex does not, so a comment could hide a git call from this check), and extended
+globs or process substitution (`@(..)`, `<(..)`). A command it cannot parse and that mentions git or the
 runner is rejected.
 The check runs on the parsed tokens, so a spelling such as g""it is still a git call.
 Not covered, because the exact-command allowlist already refuses them: git inside a quoted `sh -c`
@@ -78,6 +80,15 @@ ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 EXPANSION = ("$", "`", "{", "*", "?", "[")
 # bash joins `\<newline>` lines before parsing and splits words on space, tab and newline only; shlex
 # does neither, so these are refused outright instead of being parsed two ways.
+# Extended globs (`@(--output=/x)`, `+(..)`, `!(..)`, `*(..)`) and process substitution (`<(..)`, `=(..)`)
+# put a `(` right after a word character or a redirection. A real subshell follows whitespace, `;`, `&`,
+# `|` or the start of the command, so `(git status)` and `a&&(git status)` still pass. Off by default in
+# bash, on in some shells; refused either way. A commit message cannot contain `word(`.
+EXTGLOB = re.compile(r"[^\s;&|()]\(|[<>]\(")
+# Bash ends a line at an unquoted word-initial `#`; shlex is run with no comment character, so
+# `git status #'` + newline + `git diff --output=/x #'` is two commands to bash and one quoted word to
+# shlex. Refused in every command, since the hidden text could also hide the word `git` itself.
+COMMENT = re.compile(r"(?:^|[\s;&|()<>])#")
 UNPARSEABLE = re.compile(r"\\[\r\n]|[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -161,7 +172,9 @@ def check_runner(segment, root):
 def reason(command, root):
     if UNPARSEABLE.search(command):
         return "line continuations and control characters are not allowed in a command"
-    mentioned ="git" in command or RUNNER in command
+    if COMMENT.search(command):
+        return "shell comments (a word starting with #) are not allowed in a command"
+    mentioned = "git" in command or RUNNER in command
     try:
         parsed = list(segments(tokenize(command)))
     except ValueError:
@@ -171,6 +184,8 @@ def reason(command, root):
         return None
     if "`" in command or "$(" in command or "${" in command:
         return "command substitution is not allowed in a git or evidence-runner command"
+    if EXTGLOB.search(command):
+        return "extended globs and process substitution are not allowed in a git or evidence-runner command"
     for segment in parsed:
         for index, token in enumerate(segment):
             name = Path(token).name

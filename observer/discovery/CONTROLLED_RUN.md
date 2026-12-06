@@ -327,7 +327,16 @@ past it, and the guard was rewritten:
   a carriage return or any other control character is refused. And an unquoted glob expands in the shell
   into file names: the agent can create a file called `--output=/x`, so `git diff *` would pass it as an
   option. Glob characters (`*?[`) are therefore refused in git arguments and in `--cwd`; shlex drops
-  quotes, so this also refuses `*`, `?` and `[` inside a commit message.
+  quotes, so this also refuses `*`, `?` and `[` inside a commit message. Extended globs
+  (`@(--output=/x)`, `!(..)`; off by default in bash, on in some shells) and process substitution are
+  refused too: a `(` directly after a word character or after `<`/`>` is denied, while a real subshell
+  such as `(git status)` still passes. A commit message therefore cannot contain `word(`.
+- **Comments hide text from the parser.** Bash ends a line at an unquoted word-initial `#`; shlex is run
+  without a comment character, so ``git status #'`` + newline + ``git diff --output=/x #'`` is two
+  commands to bash and one quoted word to shlex, and the second git call would never be checked. A `#`
+  that starts a word (after whitespace, `;`, `&`, `|`, `(`, `)`, `<`, `>` or the start of the command) is
+  refused in every command, since the hidden text could also hide the word `git`. `HEAD#1` and a quoted
+  `"#1 fix"` still pass; a commit message cannot contain ` #`.
 - **`--cwd` must be a plain absolute path inside the fixture.** `$HOME`, `~`, `$(...)`, backticks and
   relative paths are refused instead of being expanded by the hook (the shell expands them differently);
   argparse's abbreviations (`--c`, `--cw`) and `--cwd=<path>` are checked too. The runner itself still
