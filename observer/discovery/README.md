@@ -49,11 +49,13 @@ Tests use temporary directories and never invoke Claude or access the network. `
   `CLAUDE*` session variables) and `--disallowedTools` denying `Read`/`Edit` (so `Grep`/`Glob`/`Write`)
   under the real `HOME`. These change `$HOME` and what is inherited, and cover the file tools; they do not
   isolate Bash;
-- `command_guard.py`, a `PreToolUse(Bash)` hook, is an allowlist for git: every git call in a command
-  (after `;`, `&&`, `|`, a newline, ...) must name a known subcommand and use only options listed for it,
-  so `--output`, `-c`, `--ext-diff`, `--no-index` and abbreviations such as `--out` are refused; it also
-  refuses `verification.py --cwd` unless the path is absolute, free of shell expansion and inside the
-  fixture;
+- `command_guard.py`, a `PreToolUse(Bash)` hook, is a whole-command allowlist: every segment of a command
+  (after `;`, `&&`, `|`, a newline, ...) must start with git, `pwd`, the fixture's test command or the
+  evidence runner, and nothing else passes (wrappers, keywords, assignments, redirections, `sh -c`). Git
+  needs a known subcommand and only options listed for it, so `--output`, `-c`, `--ext-diff`,
+  `--no-index` and abbreviations such as `--out` are refused; the runner takes only
+  `run --kind test -- <test command>` or `finalize`, and `--cwd` must be absolute, free of shell
+  expansion and inside the fixture;
 - it authenticates with `CLAUDE_CODE_OAUTH_TOKEN` (create one with `claude setup-token`) or
   `ANTHROPIC_API_KEY` from the environment and stops before starting the CLI if neither is set. It never
   reads or copies the operator's login file (a copied OAuth refresh token can rotate under the real one);
