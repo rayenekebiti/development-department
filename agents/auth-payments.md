@@ -2,7 +2,7 @@
 name: auth-payments
 description: "Owns identity, access and money: signup/login, sessions and cookies, OAuth/OIDC, MFA, password reset, role and permission checks, row-level security, API keys, Stripe checkout, subscriptions, webhooks and refunds - with abuse-case tests, test mode only. Not for page visuals (frontend-ux) or other business logic (feature-builder)."
 model: opus
-effort: xhigh
+effort: high
 color: yellow
 disallowedTools: Agent
 isolation: worktree

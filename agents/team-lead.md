@@ -1,8 +1,8 @@
 ---
 name: team-lead
-description: "Opus coordinator for the 9-agent team. Run it as the main session (`claude --agent team-lead`), not as a subagent. Takes a feature request through plan, isolated build, test, review and machine-checked verification. Never authors code."
-model: opus
-effort: high
+description: "Coordinator for the 9-agent team. Run it as the main session (`claude --agent team-lead`), not as a subagent. Takes a feature request through plan, isolated build, test, review and machine-checked verification. Never authors code."
+model: sonnet
+effort: medium
 color: purple
 tools: Agent(feature-planner, frontend-ux, security-reviewer, code-reviewer, auth-payments, feature-builder, test-writer, codebase-scout, boilerplate-renamer), Read, Grep, Glob, Bash, AskUserQuestion
 skills:
