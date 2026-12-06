@@ -33,16 +33,36 @@ Tests use temporary directories and never invoke Claude or access the network. `
 
 `launcher.py` runs one controlled `team-lead` workflow headlessly (`claude -p`, stream-json):
 
-- it copies `fixture/` into a fresh, committed repository under
-  `~/development-department-observer-fixtures/<run-id>` (override with `CLAUDE_DISCOVERY_FIXTURE_PARENT`)
-  and adds this checkout's `agents/*.md` as project agents;
+- it copies `fixture/` into a fresh, committed repository in a new `0700` temporary directory outside
+  `HOME` (override with `CLAUDE_DISCOVERY_FIXTURE_PARENT`, which must also be outside `HOME`) and adds
+  this checkout's `agents/*.md` as project agents;
 - it loads only project settings plus a generated `--settings` file: the probe on every hook event and
   the repository's `settings/settings-snippet.json` hooks and `worktree.baseRef`, unchanged;
-- it uses the existing Claude login in place (it never copies credentials) and drops inherited
-  `CLAUDE*` session variables so a launch from inside another Claude Code session starts fresh;
+- every Bash command, test code included, runs in Claude Code's **Bash sandbox** (bubblewrap), enabled
+  fail closed in the generated settings: the real `HOME` and `/run/user/<uid>` are unreadable, writes go
+  only to the fixture and the hook state, the network is cut, and `CLAUDE_CODE_TMPDIR`/`TMPDIR` are a
+  per-run directory. If the sandbox cannot start, Bash does not run. This is the only filesystem
+  boundary; it needs bubblewrap, socat and user namespaces on the host;
+- around it: a **throwaway `HOME`** beside the fixture that holds only this checkout's `hooks/*.py` at
+  `.claude/hooks/team/`, an environment built from an allowlist (`PATH`, locale, proxy and CA variables,
+  the token variable; `XDG_*` inside the throwaway `HOME`; no `SSH_AUTH_SOCK`, D-Bus, other tokens or host
+  `CLAUDE*` session variables) and `--disallowedTools` denying `Read`/`Edit` (so `Grep`/`Glob`/`Write`)
+  under the real `HOME`. These change `$HOME` and what is inherited, and cover the file tools; they do not
+  isolate Bash;
+- `command_guard.py`, a `PreToolUse(Bash)` hook, is an allowlist for git: every git call in a command
+  (after `;`, `&&`, `|`, a newline, ...) must name a known subcommand and use only options listed for it,
+  so `--output`, `-c`, `--ext-diff`, `--no-index` and abbreviations such as `--out` are refused; it also
+  refuses `verification.py --cwd` unless the path is absolute, free of shell expansion and inside the
+  fixture;
+- it authenticates with `CLAUDE_CODE_OAUTH_TOKEN` (create one with `claude setup-token`) or
+  `ANTHROPIC_API_KEY` from the environment and stops before starting the CLI if neither is set. It never
+  reads or copies the operator's login file (a copied OAuth refresh token can rotate under the real one);
 - hook state goes to `TEAM_LOOP_STATE_DIR` / `CLAUDE_TEAM_EVIDENCE_DIR` beside the fixture, outside the
   repository; permission prompts are denied (`--permission-prompts none`) and each invocation is capped
-  by `--max-budget-usd`, a timeout and an explicit `--allowedTools` list;
+  by `--max-budget-usd`, a timeout and an explicit `--allowedTools` list in which anything that runs
+  code is an exact command (the fixture's test command, alone or through the evidence runner),
+  shell access is limited to local git subcommands, and there is no bare `Edit`/`Write` rule, so edits
+  stay inside the fixture (and its agent worktrees) where `acceptEdits` allows them;
 - it sends the request, then one fixed plan-approval reply when the team lead's last line asks for the
   user, at most three invocations in all.
 
@@ -51,6 +71,7 @@ allowlisted init/result fields), `events.jsonl`, `correlations.json` and the gen
 Model output, prompts, tool input/output and stderr text are read in memory and never written.
 
 ```sh
+export CLAUDE_CODE_OAUTH_TOKEN=...   # from `claude setup-token`
 python3 -I observer/discovery/launcher.py
 ```
 
