@@ -1,106 +1,242 @@
-# Step 1 — Empirical hook-payload discovery
+# Controlled observer run
 
-## Summary
+One real `team-lead` workflow on the tiny coupon fixture, observed through Claude Code hooks, with
+correlation based only on identifiers present in the real payloads.
 
-Implemented an allowlist-only, standard-library discovery probe and 11 focused tests. The probe emits no protocol output, exits successfully on malformed input, serializes concurrent JSONL appends with POSIX file locking, and records only structural metadata plus explicitly allowlisted identifiers.
+**Verdict: SUCCESS for the observation foundation**, with the limitations listed at the end. This is
+not evidence of token efficiency, self-optimization, or production readiness.
 
-A complete `team-lead` workflow did **not** occur. The persistent recovery launch exited with code 1 before `SessionStart`; no hook payload was captured and the fixture remained unchanged. Consequently, this report makes no claim about the presence or absence of fields in real Claude Code hook payloads.
+| | |
+|---|---|
+| Final run | `run-20261206T121632Z-315acd88` |
+| Session ID | `b9c64ba2-1aba-4be5-a67a-7b12b0673e1d` |
+| Source revision | `235e6160ab40caccfda140df543a0eef84663d91`, clean tree (0 dirty paths). Rebased afterwards onto `origin/main` (`ba50b40`); `observer/`, `agents/` and `settings/` are byte-identical between the run revision and the PR head |
+| Workflow / fixture | `team-lead-full` / `coupon-order-v1` (template tree sha256 `8c76e13c7908fc7869bc83f48279bbf95717b602b672e767c5a5d1e942d9305d`) |
+| Effective observer settings | sha256 `7a8f7adfe97419f010f51e4ad17b75e2b77823539f23806fd3960d3d0f3826a8` |
+| probe.py / launcher.py / agents | `5eeb658c…fbbc1a` / `6952675e…27c54d4` / `027cf7d3…9025ede` (sha256) |
+| Start / end (UTC) | 2026-12-06T12:16:32 / 2026-12-06T12:21:37 |
+| Trace | `observer/discovery/runs/run-20261206T121632Z-315acd88/events.jsonl` (local, git-ignored), sha256 `725e4150514ac3db5f949c1a50cd6765bb7ad2c689593c5cbaa7f2ae39a03ec4` |
+| Runtime | Claude Code 2.1.332, model `claude-opus-5-5` (team lead), Python 3.14.4, git 2.53.0, Linux 7.0.0-44-generic |
 
-## Files changed
+---
 
-- `.gitignore` — excludes generated `observer/discovery/runs/` artifacts.
-- `observer/discovery/probe.py` — implements sanitized stdin parsing, allowlisted records, local UUID/timestamps, append sequencing, error categories, and locked JSONL writes.
-- `observer/discovery/tests/test_probe.py` — adds 11 standard-library tests for payloads, data minimization, failures, concurrency, and unchanged existing-hook decisions.
-- `observer/discovery/README.md` — documents the collection boundary, ordering semantics, test command, and non-production scope.
-- `observer/discovery/CONTROLLED_RUN.md` — records the run outcome, observations, limitations, and proposed next step.
+## BEFORE
 
-No existing agent or hook was changed.
+### Previous failure
 
-## Fixture and observed request
+The earlier launcher drove the interactive terminal UI through a pseudo-terminal, with a temporary
+`HOME`/`CLAUDE_CONFIG_DIR` holding a copied login, and project-only settings in a disposable fixture.
+No attempt produced a hook event.
 
-The disposable repository is `/home/rayene/development-department-hook-fixture`. It contains a frozen `Order` dataclass, two passing standard-library unit tests, no credentials, and no external services. Its baseline command was `python3 -m unittest discover -s tests -v` (exit 0, 2 tests).
+| Attempt (UTC) | Exit | Stage reached | Terminal state | Hook events |
+|---|---:|---|---|---:|
+| 2026-12-02T03:39 | 1 | process exited after 10.6 s | not recorded | 0 |
+| 2026-12-02T03:52 (`step2-startup-01`) | 143 | killed at 600 s idle timeout | not recorded | 0 |
+| 2026-12-02T04:09 (`step2-startup-02`) | 143 | killed at startup idle timeout | `onboarding_theme` | 0 |
+| 2026-12-02T04:11 (`step2-startup-03`) | 143 | onboarding confirmed, then idle | `unclassified_output` | 0 |
+| 2026-12-06T11:20 reproduction (`before-repro-20261206T112052Z`) | 143 | onboarding confirmed, then idle | `login_required` | 0 |
 
-The unchanged request asked for a planner checkpoint, builder implementation, independent test-writer additions, correctness and security reviews, and final verification. The feature was optional `Order.total_cents(coupon)` support for `SAVE10`, `TAKE500`, empty coupons, and invalid coupons, using approximately 3–4 changed files and no dependencies or commits.
+The reproduction ran the unchanged `origin/main` launcher with a fresh, credential-free temporary `HOME`
+(the old copied login was deliberately not reused, see below).
 
-Project-only settings under the fixture supplied the existing hooks plus the independent discovery command. A temporary `HOME` isolated hook state; the existing Claude login was read without running `install.sh` or changing global settings. No plugin or MCP server was installed.
+### Classification and root cause: CONFIGURATION
 
-## Observed hook capabilities
+A fresh config directory has never completed first-run setup (its `.claude.json` has no onboarding or
+theme state), so the interactive UI shows the theme picker and then the login screen before any session
+exists. `SessionStart` and every other hook fire only after that, so the probe could never run. The
+first attempt's exit 1 left no diagnostic and stays **UNKNOWN**.
 
-“Not observed” below means that the workflow never reached hook execution. It is **not** evidence that Claude Code lacks the event or field.
+A secondary **AUTHENTICATION** hazard: the temporary `HOME` held a copied OAuth credential whose access
+token had expired and whose refresh token no longer matched the live login (it had since rotated).
+Refreshing with it could trip refresh-token reuse detection on the user's real session, so it was not
+used and is not part of the fix.
 
-| Hook event | Observed? | Session/run ID | Agent identity | Parent/delegation ID | Tool-call ID | Tool result | Important limitations |
-|---|---|---|---|---|---|---|---|
-| UserPromptSubmit | No | Not observed | N/A | N/A | N/A | N/A | CLI exited before `SessionStart`; payload capabilities unverified |
-| PreToolUse | No | Not observed | Not observed | Not observed | Not observed | No | No tool call occurred in the observed fixture |
-| PostToolUse | No | Not observed | Not observed | Not observed | Not observed | Not observed | Result structure and nested result identifiers were tested only with synthetic payloads |
-| SubagentStop | No | Not observed | Not observed | Not observed | N/A | N/A | No subagent started |
-| Stop | No | Not observed | Not observed | N/A | N/A | N/A | No main-agent turn completed |
-| SessionStart | No | Not observed | Not observed | N/A | N/A | N/A | Its absence defines the startup boundary; it is not proof that the event is unsupported |
-| Other events | None | Not observed | Not observed | Not observed | Not observed | Not observed | Instrumented lifecycle/failure events likewise produced no records |
+### Minimal fix
 
-## Sanitized timeline
+Run the workflow in print mode (`claude -p --output-format stream-json`), which has no onboarding or
+trust screens, with the existing login used in place (never copied). Hook state is isolated through
+the variables the hooks already honor (`TEAM_LOOP_STATE_DIR`, `CLAUDE_TEAM_EVIDENCE_DIR`), kept beside
+the fixture outside the repository in a `0700` directory. Controls kept or tightened:
 
-```text
-launcher start
-  → Claude CLI process exited with code 1 after approximately 10.6 seconds
-  → no SessionStart discovery event
-  → no discovery events.jsonl created
-  → fixture files unchanged
-```
+- project setting sources only, plus one generated `--settings` file: the probe on every hook event and
+  the repository's `settings/settings-snippet.json` hooks and `worktree.baseRef: head`, unchanged;
+- `--strict-mcp-config` with no MCP servers; `--permission-mode acceptEdits`;
+  `--permission-prompts none` (anything that would prompt is denied, never approved);
+- an explicit `--allowedTools` list: file tools, `Agent`, `AskUserQuestion`, `python3`, read-only shell
+  utilities and the local git subcommands the workflow needs (status, diff, show, log, ls-files,
+  rev-parse, merge-base, branch, checkout, switch, add, commit, cherry-pick, worktree). No `git push`,
+  `fetch`, `remote` or `config`; nothing broadens network access;
+- `--max-budget-usd 20` and a 75-minute timeout per invocation, 150 minutes and 3 invocations overall;
+- inherited `CLAUDE*` variables from the host Claude Code session are dropped (34 in these runs) so the
+  CLI starts like a fresh terminal session; no credential variable was present.
 
-The ignored `observer/discovery/runs/launcher-status.json` contains only launcher lifecycle booleans, fixed status categories, timestamps, and the exit code. There is no hook-event timeline to represent.
+Each run copies `fixture/` (now in the repository) into a fresh committed repository under
+`~/development-department-observer-fixtures/<run-id>` with this checkout's `agents/*.md` as project
+agents. The fixture's git repository has a baseline commit because worktree-isolated agents need one.
+The request now permits local commits on the feature branch and temporary agent branches, because
+`feature-builder` and `test-writer` run in worktrees and must commit for integration. It still forbids
+pushing, dependencies, external services and `.claude` changes.
 
-## Correlation findings
+### Scope of the scripted plan approval
 
-### EXPLICIT
+The launcher sends exactly one fixed reply when the team lead's last line asks for the user:
+"I approve the plan as written. Continue the approved workflow: build, independent tests, both reviews
+and final verification. Do not push." It covered local commits inside the disposable fixture only:
 
-None. No hook identifiers were observed.
+- the fixture repository has **no remote** (`git remote` is empty), and `git push` is not allowed;
+- fixture `main` stayed at the baseline commit; all work landed on the local `feature/coupons` branch;
+- edits are limited by `acceptEdits` to the fixture directory; any other write, deploy or network
+  action would have needed a permission prompt, which `--permission-prompts none` denies.
 
-### INHERITED
+---
 
-Only the launch context is known: the process was launched in the disposable fixture with project-only settings and a temporary `HOME`. This is not a hook-payload correlation.
+## AFTER
 
-### AMBIGUOUS
+### Final run: `run-20261206T121632Z-315acd88`
 
-The definitive startup error is unknown. The launcher intentionally retained no raw terminal text, and no hook event established how far initialization progressed. `claude doctor` reached the API endpoint but its separate sign-in connectivity check did not answer within 10 seconds; this is a diagnostic observation, not proof of the launch failure's cause.
+| Invocation | Input | Exit | Duration | Turns | Cost (USD) | Last-line marker | Permission denials |
+|---|---|---:|---:|---:|---:|---|---|
+| 1 | request | 0 | 86 s | 6 | 0.39 | NEEDS YOU (plan checkpoint) | 1 (Bash) |
+| 2 | fixed plan approval | 0 | 219 s | 17 | 1.63 | VERIFIED | 6 (Bash) |
 
-### UNAVAILABLE
+Launcher outcome `workflow_returned`, launcher exit 0, no stderr lines, no timeout. The stopping point
+was checked against the fixture, not taken from the model's text:
 
-Session continuity, main/subagent identity, delegation parentage, Pre/Post tool pairing, and actual `PostToolUse` result availability are all unverified empirically. Missing plugins and skills could not be assessed. Parallel-agent ordering was tested synthetically, not observed in a real run.
+- fixture `feature/coupons` = `c1009b4`: plan, implementation, README and edge-case test commits on top
+  of baseline `81e388a`; 5 files changed; 15 fixture tests pass; agent worktrees were removed;
+- the evidence store holds a `final` record on HEAD `c1009b4` (clean, CI not required), citing a passing
+  `test` check recorded on that same HEAD.
 
-## Test results
+Delegations observed (agent types from `SubagentStart`): feature-planner, feature-builder (twice),
+test-writer, code-reviewer, security-reviewer.
 
-| Command | Exit status | Result |
-|---|---:|---|
-| `python3 -m unittest discover -s observer/discovery/tests -v` | 0 | 11 tests passed |
-| `python3 -m unittest discover -s improve -v` | 0 | 20 existing tests passed |
-| `python3 -m unittest discover -s tests -v` (fixture, before launch) | 0 | 2 baseline tests passed |
-| `python3 -m json.tool .claude/settings.json > /dev/null` (fixture) | 0 | Project settings parsed |
-| `git diff --check` (development checkout) | 0 | No whitespace errors |
+### Hook events and correlation
 
-The global `/home/rayene/.claude/settings.json` SHA-256 was `58a4edb6856c6da3c44c1ca5145abe41103f9dc835a8bc332ad6c77494aea376` before and after the attempts.
+From `correlations.json` (all counts from the real trace):
 
-## Limitations
+| Measure | Count |
+|---|---:|
+| Events received / accepted / rejected | 131 / 131 / 0 |
+| Malformed trace lines | 0 |
+| By hook | PreToolUse 53, PostToolUse 43, PostToolUseFailure 3, PermissionRequest 7, SubagentStart 6, SubagentStop 8, SessionStart 2, SessionEnd 2, Stop 2, UserPromptSubmit 2, InstructionsLoaded 3 |
+| Tool pre/post pairs by `session_id + agent_id + tool_use_id` | 46 (3 ending in `PostToolUseFailure`) |
+| PreToolUse with no terminal event (UNAVAILABLE) | 7 |
+| PostToolUse with no PreToolUse | 0 |
+| Tool events missing `tool_use_id` / ambiguous | 0 / 0 |
+| Subagent lifecycles by `session_id + agent_id` | 6 (2 extra repeated stops) |
+| Unmatched or ambiguous subagent events | 0 |
+| Delegation calls (Agent tool) linked / unlinked | 6 / 0 |
+| PermissionRequest events that cannot be linked | 7 |
 
-- No complete or partial `team-lead` turn, tool call, delegation, review, or final verification occurred.
-- The first temporary-checkout launch produced no events; its launcher was corrected to separate the positional prompt from variadic `--allowedTools`.
-- A harness restart then removed the temporary checkout and all artifacts. The work was reconstructed under `/home/rayene` for persistence.
-- The persistent recovery launch also exited before `SessionStart`. No further run was attempted.
-- The launcher's no-raw-output design did not preserve a definitive startup error category. A future diagnostic launcher should map startup failures to fixed categories without storing terminal text.
-- Real payload schemas, result structures, plugin/skill availability, workflow pauses, and concurrent subagent behavior remain unverified.
-- The probe uses POSIX `fcntl` locking; Windows locking was not implemented or tested.
+Every delegation link uses the `agentId` returned in the Agent tool's `tool_response`, matched to the
+`agent_id` of `SubagentStart`/`SubagentStop` in the same session. The 7 unmatched `PreToolUse` events
+are Bash calls by team-lead (2), feature-builder, code-reviewer and security-reviewer (3), each
+observed beside one of the 7 `PermissionRequest` events, which matches the 7 permission denials the
+CLI reported. `PermissionRequest` has no `tool_use_id`, so which request belongs to which call stays
+**UNKNOWN**; adjacency is not used as evidence.
 
-## Recommended Step 2
+### Real payload structure (Claude Code 2.1.332)
 
-First make startup diagnosable without collecting raw terminal output: record fixed launcher stages (`arguments_parsed`, `settings_loaded`, `session_started`, `first_prompt_submitted`) and fixed error categories, then obtain one successful workflow after the startup blocker is resolved.
+Field names and types only; values were never stored beyond the probe's allowlist.
 
-Once real payloads exist, use the smallest explicit-identifier graph justified by those observations:
+- **Common:** `session_id`, `transcript_path`, `cwd`, `hook_event_name`; `prompt_id` on all events
+  except `SessionStart`; `agent_type` is present on main-session events of a `--agent` session
+  (`team-lead`), with no `agent_id`.
+- **Subagent context:** `agent_id` and `agent_type` on the subagent's own tool events and on
+  `SubagentStart`/`SubagentStop`. Main-session tool events have no `agent_id`.
+- **PreToolUse:** `tool_name`, `tool_input`, `tool_use_id`, `permission_mode`, `effort`.
+- **PostToolUse:** as PreToolUse plus `tool_response`, `duration_ms`.
+- **PostToolUseFailure:** as PreToolUse plus `error`, `is_interrupt`, `duration_ms`; no `tool_response`.
+- **PermissionRequest:** `tool_name`, `tool_input`, `permission_suggestions`; **no `tool_use_id`**.
+- **Agent `tool_response`:** always `agentId`; synchronous results add `agentType`, `content`, `usage`,
+  `totalTokens`, `totalToolUseCount`, `toolStats`, and `worktreePath`/`worktreeBranch` for isolated
+  agents; asynchronous launches return `isAsync`, `status`, `outputFile`, `canReadOutputFile`.
+- **SubagentStop:** `stop_hook_active`, `agent_transcript_path`, `last_assistant_message`,
+  `background_tasks`, `session_crons`. One agent emits a **new `SubagentStop` for each stop attempt**
+  when a SubagentStop hook blocks (feature-builder and test-writer here, both behind the evidence gate).
+- **SessionStart:** `source`, `agent_type`; on resume also `seconds_since_last_response`,
+  `context_tokens`, `prompt_cache_likely_expired`, `estimated_cache_write_usd`.
+- **Stop:** `stop_hook_active`, `last_assistant_message`, `background_tasks`, `session_crons`.
+- **SessionEnd:** `reason`. **InstructionsLoaded:** `file_path`, `memory_type`, `load_reason`.
+- **StopFailure** (seen only in the rate-limited attempt): `error`, `last_assistant_message`, plus
+  `agent_id`/`agent_type` when a subagent fails.
 
-- **Session:** `session_id`.
-- **Agent instance:** `(session_id, agent_id)`, with `agent_type` as an attribute.
-- **Delegation:** the `Agent` call's `tool_use_id`; link it to a subagent only through an explicit parent ID or an allowlisted returned `agentId` matching the subagent's `agent_id`.
-- **Tool call:** `(session_id, agent_id, tool_use_id)`, pairing `PreToolUse` and `PostToolUse` on that exact key.
-- **Subagent lifecycle:** match `SubagentStart` and `SubagentStop` by session and agent ID.
-- **Observation order:** retain the local UUID and append sequence for ordering only, never as causality or delegation evidence.
+`parent_tool_use_id` never appeared in any payload, so delegation is linked only through the returned
+`agentId`.
 
-Keep unmatched relationships `AMBIGUOUS` or `UNAVAILABLE`; do not promote timestamp proximity to `EXPLICIT`. This model is a proposal only and was not implemented.
+### Changes made because of this evidence
+
+- `correlate.py`: `PreToolUse` pairs with `PostToolUse` **or `PostToolUseFailure`** on the same explicit
+  key; one `SubagentStart` owns every `SubagentStop` of the same `session_id + agent_id`; pairing is
+  symmetric, so duplicates are `AMBIGUOUS` instead of being double-counted; events missing a key, unmatched
+  events, malformed trace lines and `PermissionRequest` events are counted in a new `summary`.
+- `probe.py`: unchanged. Its allowlist already captured every identifier the runtime emits.
+- `tests/test_real_schema.py`: 15 tests using **synthetic fixtures derived from the real schema** (key
+  sets as observed, invented values). They cover explicit-ID tool pairing (main and subagent),
+  failure pairing, denied calls, missing `tool_use_id`, out-of-order and duplicate events, cross-session
+  and cross-agent isolation, async delegation by returned `agentId`, unknown delegation, repeated
+  subagent stops, duplicate starts, rejected probe records, malformed trace lines, and allowlist
+  sanitization of unexpected sensitive fields. The existing synthetic tests are unchanged.
+
+### All attempts after the fix
+
+| Run | Source | Kind | Outcome | Events |
+|---|---|---|---|---:|
+| `preflight-smoke-112530` | uncommitted | haiku, one Agent call; **not the controlled run** | SessionStart, 2 tool pairs, 1 lifecycle, 1 delegation linked | 12 |
+| `preflight-failure-112603` | uncommitted | haiku; compound command | needed approval, auto-denied: unmatched PreToolUse + PermissionRequest | 6 |
+| `preflight-permissions-112628` | uncommitted | haiku; failing, `cd &&` and `$HOME` commands | showed `PostToolUseFailure` carries `tool_use_id`; the other two were allowed | 10 |
+| `run-20261206T112702Z-7f962fec` | `b522abe` | full workflow | marker VERIFIED; fixture finalization on `3863ecc`; 157 events, 52 tool pairs, 8 unmatched pre, 5/5 delegations linked; exposed repeated `SubagentStop` | 157 |
+| `run-20261206T113744Z-bf4fc2eb` | `ddd746f` | full workflow | **failed, RESOURCE_LIMIT**: exit 1 after 16 s; the planner subagent hit an API `rate_limit` error (`StopFailure`), the Agent call ended in `PostToolUseFailure`, no marker; 1 delegation left unlinked and its SubagentStart unmatched | 14 |
+| `run-20261206T121632Z-315acd88` | `235e616` | full workflow, **final** | success (above) | 131 |
+
+The rate-limit classification for the failed run comes from the error type recorded in the local session
+transcript (read in memory; only the type was printed). It is an account usage limit, not an observer
+or workflow defect. The run used the same bounds and controls as the others.
+
+### Verification commands (after rebasing onto `origin/main`)
+
+| Command | Result |
+|---|---|
+| `python3 -m unittest discover -s observer/discovery/tests -v` | 38 tests, OK |
+| `python3 -m unittest discover -s tests -v` | 84 tests, OK |
+| `python3 -m unittest discover -s improve -v` | 20 tests, OK |
+| `python3 -m unittest discover -s optimize/tests -t . -v` | 174 tests, OK |
+| `bash -n install.sh sandbox/run.sh sandbox/entrypoint.sh sandbox/snapshot.sh` | OK |
+| `python3 -m compileall -q hooks improve tests optimize observer tools` | OK |
+| `git diff --check origin/main` | no whitespace errors |
+| `python3 -I observer/discovery/launcher.py` (final run) | exit 0, outcome `workflow_returned` |
+
+The observer tests already run in CI (`.github/workflows/verify.yml`, step "Test observer discovery").
+
+### Data handling
+
+- The trace and correlations hold only allowlisted identifiers, event and tool names, agent types, and
+  key-name/type schemas. An audit of both runs found no prompt, command, file content, fixture term or
+  home path in `events.jsonl` or `correlations.json`.
+- No raw hook payload was ever written: the probe sanitizes in memory. The launcher reads stream-json and
+  stderr in memory and persists only counts, fixed categories and allowlisted init/result fields.
+- `runs/` is git-ignored, and each run directory is created `0700`. The team's evidence store (which holds command lines and output
+  tails) lives beside the fixture, outside the repository, in a `0700` directory.
+- Claude Code itself still writes its normal session transcripts under `~/.claude/projects/`; the
+  observer neither creates nor copies them.
+
+### Limitations and unknowns
+
+- **Sandbox:** the Docker container boundary was not used because Docker is not installed. The run is a
+  host process, constrained by permissions and the allowlist only.
+- **Plugins and skills:** with project-only settings, init reported 4 plugins and 18 skills; which ones
+  were loaded (for example the `superpowers` skills the agents preload) was not recorded.
+- **Installed hooks:** the team's hooks run from `~/.claude/hooks/team`. In the final run they matched the
+  run revision except `team_loop.py`, which was the newer `origin/main` version (#11, reinstalled between
+  runs); the PR branch is rebased onto that version.
+- **Not observed:** `PermissionDenied`, `Notification`, `PreCompact`, `PostCompact`, and `StopFailure` in
+  the final run. Absence in one short run is not proof the runtime cannot emit them.
+- **Unverified values:** the probe records only types for `stop_hook_active`, `source`, `reason` and
+  `error`, so their real values (and whether a repeated `SubagentStop` had `stop_hook_active` true) are
+  unverified.
+- **Unknown relationships:** `PermissionRequest` to tool call (no `tool_use_id`); any subagent-to-parent
+  link other than the returned `agentId` (`parent_tool_use_id` never appeared). In run 1, one
+  `InstructionsLoaded` event carried a different `session_id` from the rest of the run; it was not
+  correlated.
+- **Scope:** one tiny fixture, one Claude Code version, POSIX `fcntl` locking only. Nothing here measures
+  token efficiency or validates the optimizer.
