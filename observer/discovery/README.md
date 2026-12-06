@@ -12,6 +12,9 @@ Each input payload produces one JSON object containing:
 - explicitly allowlisted session, agent, delegation, and tool identifier values when present at the top level;
 - the tool name when present;
 - for `tool_response`, only its JSON type, immediate object key names/types, array item types, and explicitly allowlisted agent/tool correlation identifiers;
+- the numeric `duration_ms` of a tool event, when present;
+- for an `Agent` result only, the numbers `totalTokens`, `totalDurationMs` and `totalToolUseCount`, the
+  numeric fields of `usage`, and the key names/types of `usage` (text values are dropped);
 - probe status and a fixed error category.
 
 Prompts, reports, transcript path values, tool arguments, commands, source files, environment values, and general tool result values are never written. Invalid JSON and non-object JSON are recorded only as fixed error categories. The probe always exits 0 and emits no hook protocol output. A storage failure is attempted again in a sibling `.errors.jsonl` file using the same sanitized record.
@@ -55,7 +58,11 @@ python3 -I observer/discovery/launcher.py
 counts. It pairs `PreToolUse` with `PostToolUse` or `PostToolUseFailure` by session, agent and tool-use
 ID; pairs one `SubagentStart` with every `SubagentStop` of the same session and agent ID (a blocked stop
 repeats); and links a delegation only through a parent tool-use ID or the `agentId` returned by the
-Agent tool. Missing, duplicate and unlinkable records stay `UNAVAILABLE` or `AMBIGUOUS` and are counted,
+Agent tool. Each Agent call also gets a `delegations` entry with the numeric usage its own result
+reported (`REPORTED`) or `UNAVAILABLE`, for example when the agent was launched in the background; its
+agent type comes only from the `SubagentStart` whose `agent_id` matches the returned `agentId`. In Claude Code
+2.1.332 `totalTokens` equalled the sum of the `usage` token fields in every observed result, which
+indicates both describe the subagent's last model call, not its cumulative spend; do not sum them as cost. Missing, duplicate and unlinkable records stay `UNAVAILABLE` or `AMBIGUOUS` and are counted,
 as are malformed trace lines and `PermissionRequest` events (which carry no `tool_use_id`). Timestamps
 and append sequences never establish identity or causality.
 

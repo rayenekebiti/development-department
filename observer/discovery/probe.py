@@ -15,6 +15,9 @@ IDENTIFIERS = (
     "parent_agent_id", "parent_agent_type", "delegation_id", "parent_delegation_id", "tool_name",
     "tool_use_id", "tool_call_id", "parent_tool_use_id",
 )
+# Numeric Agent-result fields observed with Claude Code 2.1.332. Only numbers are kept.
+AGENT_RESULT_METRICS = ("totalTokens", "totalDurationMs", "totalToolUseCount")
+DELEGATION_TOOL = "Agent"
 RESULT_IDENTIFIERS = (
     "agentId", "agent_id", "agentType", "agent_type", "parentToolUseId", "parent_tool_use_id",
     "toolUseId", "tool_use_id",
@@ -37,6 +40,20 @@ def json_type(value):
     return "unknown"
 
 
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def agent_metrics(response):
+    """Numeric totals of an Agent result and the numeric fields of its `usage`; never text."""
+    metrics = {key: response[key] for key in AGENT_RESULT_METRICS if is_number(response.get(key))}
+    usage = response.get("usage")
+    if isinstance(usage, dict):
+        metrics["usage"] = {key: value for key, value in usage.items() if is_number(value)}
+        metrics["usage_schema"] = {key: json_type(value) for key, value in usage.items()}
+    return metrics
+
+
 def result_schema(value):
     """Record result structure and explicit correlation IDs, never general result values."""
     schema = {"type": json_type(value)}
@@ -57,6 +74,8 @@ def new_record(status="ok", error_category=None):
         "payload_schema": {},
         "tool_response_schema": None,
         "tool_response_identifiers": {},
+        "tool_response_metrics": {},
+        "duration_ms": None,
         **{key: None for key in IDENTIFIERS},
     }
 
@@ -80,6 +99,8 @@ def sanitize(raw):
         value = payload.get(key)
         if isinstance(value, str):
             record[key] = value
+    if is_number(payload.get("duration_ms")):
+        record["duration_ms"] = payload["duration_ms"]
     if "tool_response" in payload:
         response = payload["tool_response"]
         record["tool_response_schema"] = result_schema(response)
@@ -87,6 +108,8 @@ def sanitize(raw):
             record["tool_response_identifiers"] = {
                 key: response[key] for key in RESULT_IDENTIFIERS if isinstance(response.get(key), str)
             }
+            if record["tool_name"] == DELEGATION_TOOL:
+                record["tool_response_metrics"] = agent_metrics(response)
     return record
 
 
