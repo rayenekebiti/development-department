@@ -54,6 +54,18 @@ def agent_post(tool_use_id, agent_id, **kwargs):
     return post(tool_use_id, tool_name="Agent", tool_response=response, **kwargs)
 
 
+def sync_agent_post(tool_use_id, agent_id, **kwargs):
+    """A completed (synchronous) Agent result, shaped like the observed keys; values are synthetic."""
+    response = {"status": "completed", "prompt": SECRET, "agentId": agent_id, "agentType": "feature-builder",
+                "content": [{"type": "text", "text": SECRET}], "resolvedModel": "model",
+                "totalDurationMs": 4200, "totalTokens": 1234, "totalToolUseCount": 7,
+                "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 300,
+                          "service_tier": SECRET, "server_tool_use": {"web_search_requests": 0}},
+                "toolStats": {"Bash": 3}, "toolsUsed": ["Bash"], "canContinueAgent": True,
+                "worktreePath": f"/tmp/{SECRET}", "worktreeBranch": SECRET}
+    return post(tool_use_id, tool_name="Agent", tool_response=response, **kwargs)
+
+
 def subagent(event, agent_id, **kwargs):
     extra = {}
     if event == "SubagentStop":
@@ -94,6 +106,23 @@ class RealSchemaSanitizationTest(unittest.TestCase):
         self.assertEqual(sanitized["payload_schema"]["api_key"], "string")
         self.assertEqual(sanitized["tool_response_schema"]["keys"]["token"], "string")
         self.assertEqual(sanitized["tool_response_identifiers"], {"agentId": "a"})
+
+
+    def test_agent_result_keeps_only_numeric_usage(self):
+        record = probe.sanitize(json.dumps(sync_agent_post("t1", "child")))
+        self.assertNotIn(SECRET, json.dumps(record))
+        self.assertEqual(record["duration_ms"], 12)
+        metrics = record["tool_response_metrics"]
+        self.assertEqual((metrics["totalTokens"], metrics["totalDurationMs"], metrics["totalToolUseCount"]),
+                         (1234, 4200, 7))
+        self.assertEqual(metrics["usage"], {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 300})
+        self.assertEqual(metrics["usage_schema"]["service_tier"], "string")
+        self.assertEqual(metrics["usage_schema"]["server_tool_use"], "object")
+
+    def test_non_agent_results_never_yield_metrics(self):
+        response = {"totalTokens": 5, "usage": {"input_tokens": 1}, "stdout": SECRET}
+        record = probe.sanitize(json.dumps(post("t1", tool_response=response)))
+        self.assertEqual(record["tool_response_metrics"], {})
 
 
 class RealSchemaCorrelationTest(unittest.TestCase):
@@ -145,6 +174,26 @@ class RealSchemaCorrelationTest(unittest.TestCase):
         self.assertEqual((summary["delegation_calls"], summary["delegation_calls_linked"]), (1, 1))
         self.assertEqual(summary["subagent_lifecycle_pairs"], 1)
         self.assertEqual(summary["delegation_unresolved"], 0)
+
+    def test_delegation_usage_comes_from_its_own_result(self):
+        result = correlate(records(
+            pre("sync", tool_name="Agent"), subagent("SubagentStart", "builder"),
+            subagent("SubagentStop", "builder"), sync_agent_post("sync", "builder"),
+            pre("async", tool_name="Agent"), subagent("SubagentStart", "reviewer"),
+            agent_post("async", "reviewer"), subagent("SubagentStop", "reviewer")))
+        by_call = {d["delegation_tool_use_id"]: d for d in result["delegations"]}
+        self.assertEqual(by_call["sync"]["usage_status"], "REPORTED")
+        self.assertEqual(by_call["sync"]["metrics"]["totalTokens"], 1234)
+        self.assertEqual(by_call["sync"]["agent_type"], "feature-builder")
+        self.assertEqual(by_call["async"]["usage_status"], "UNAVAILABLE")
+        self.assertIsNone(by_call["async"]["metrics"])
+        self.assertEqual((result["summary"]["delegation_usage_reported"],
+                          result["summary"]["delegation_usage_unavailable"]), (1, 1))
+
+    def test_delegation_without_result_has_no_usage_or_type(self):
+        result = correlate(records(pre("lost", tool_name="Agent"), subagent("SubagentStart", "x")))
+        (entry,) = result["delegations"]
+        self.assertEqual((entry["agent_id"], entry["agent_type"], entry["usage_status"]), (None, None, "UNAVAILABLE"))
 
     def test_unknown_delegation_stays_unavailable(self):
         no_id = post("call", tool_name="Agent", tool_response={"status": "completed"})

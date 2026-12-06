@@ -158,8 +158,37 @@ def correlate(records, malformed_lines=0):
 
     agent_calls = {(r.get("session_id"), r["tool_use_id"]) for r in pre_tools + post_tools
                    if r.get("tool_name") == DELEGATION_TOOL}
-    return {"relationships": relationships, "unresolved": problems,
-            "summary": summarize(records, relationships, problems, agent_calls, linked_calls, malformed_lines)}
+    delegations = delegation_usage(agent_calls, post_tools, starts)
+    summary = summarize(records, relationships, problems, agent_calls, linked_calls, malformed_lines)
+    summary["delegation_usage_reported"] = sum(1 for d in delegations if d["usage_status"] == "REPORTED")
+    summary["delegation_usage_unavailable"] = sum(1 for d in delegations if d["usage_status"] == "UNAVAILABLE")
+    return {"relationships": relationships, "unresolved": problems, "delegations": delegations,
+            "summary": summary}
+
+
+def delegation_usage(agent_calls, post_tools, starts):
+    """One entry per Agent call with the numbers its own result reported, keyed by explicit IDs.
+
+    The agent type comes only from a SubagentStart whose agent_id equals the returned agentId.
+    A result without numeric totals (for example a background launch) stays UNAVAILABLE.
+    """
+    entries = []
+    for session_id, tool_use_id in sorted(agent_calls, key=lambda call: (str(call[0]), call[1])):
+        posts = [p for p in post_tools if p.get("tool_name") == DELEGATION_TOOL
+                 and p.get("session_id") == session_id and p["tool_use_id"] == tool_use_id]
+        post = posts[0] if len(posts) == 1 else None
+        ids = (post or {}).get("tool_response_identifiers") or {}
+        agent_id = ids.get("agentId") or ids.get("agent_id")
+        types = {s.get("agent_type") for s in starts
+                 if agent_id and s.get("session_id") == session_id and s.get("agent_id") == agent_id}
+        metrics = (post or {}).get("tool_response_metrics") or {}
+        entries.append({
+            "session_id": session_id, "delegation_tool_use_id": tool_use_id, "agent_id": agent_id,
+            "agent_type": types.pop() if len(types) == 1 else None,
+            "usage_status": "REPORTED" if "totalTokens" in metrics else "UNAVAILABLE",
+            "metrics": metrics or None,
+        })
+    return entries
 
 
 def summarize(records, relationships, problems, agent_calls, linked_calls, malformed_lines=0):
