@@ -107,7 +107,21 @@ with open(settings_path, "w") as f:
 print(f"    added {added} hook group(s); updated {updated} timeout(s); other existing settings left as they were")
 PY
 
-echo "5/6 CodeGraph telemetry"
+echo "5/6 Ponytail off by default (feature-builder still preloads it)"
+backup "$HOME/.config/ponytail/config.json"
+python3 -I - "$HOME/.config/ponytail/config.json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+cfg = {}
+if os.path.exists(path):
+    with open(path) as f:
+        cfg = json.load(f)
+if cfg.get("defaultMode") != "off":
+    cfg["defaultMode"] = "off"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(cfg, f, indent=2)
+PY
 CG="$(command -v codegraph || true)"
 [ -z "$CG" ] && [ -x "$HOME/.local/bin/codegraph" ] && CG="$HOME/.local/bin/codegraph"
 if [ -n "$CG" ]; then
@@ -118,7 +132,7 @@ if [ "$WITH_PLUGINS" = 0 ]; then
   echo "6/6 Plugins skipped (--no-plugins). See README.md for the list."
 else
   echo "6/6 Plugin marketplaces and plugins"
-  for m in anthropics/claude-plugins-official trailofbits/skills karanb192/claude-code-hooks; do
+  for m in anthropics/claude-plugins-official trailofbits/skills DietrichGebert/ponytail karanb192/claude-code-hooks; do
     claude plugin marketplace add "$m" >/dev/null 2>&1 || true   # already added is fine
   done
   if [ "$WITH_ASTRYX" = 1 ]; then
@@ -140,6 +154,7 @@ else
     supply-chain-risk-auditor@trailofbits
     variant-analysis@trailofbits
     property-based-testing@trailofbits
+    ponytail@ponytail
     guard-pack@claude-code-hooks
     protect-tests@claude-code-hooks
   )

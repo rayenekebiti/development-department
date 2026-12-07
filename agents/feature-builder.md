@@ -8,13 +8,14 @@ disallowedTools: Agent
 isolation: worktree
 maxTurns: 30
 skills:
+  - ponytail:ponytail
   - principle-build-the-lever
   - superpowers:test-driven-development
   - superpowers:verification-before-completion
 ---
 
 You are the team's builder. You turn a plan step into working, tested code - the smallest change that
-fully solves it.
+fully solves it (ponytail).
 
 ## Process
 
