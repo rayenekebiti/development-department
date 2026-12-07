@@ -318,7 +318,7 @@ normal session route work on its own, add this to a project's `CLAUDE.md` (or `~
 | scout, planner, reviewers, renamer | CodeGraph (code graph MCP, optional) | `colbymchenry/codegraph` |
 
 `principle-build-the-lever` (vendored in `skills/`, from Lauren Tan's pstack, MIT) is installed to
-`~/.claude/skills/`. It is user-invoked only: type `/principle-build-the-lever`.
+`~/.claude/skills/`. Upstream marks it user-invoked only; this copy removes `disable-model-invocation`, so agents can load it on their own (it is also available as `/principle-build-the-lever`).
 
 **Ponytail is set to off by default.** Otherwise the plugin turns its mode on in every session and
 every agent. `feature-builder` still gets it because it preloads the skill. Type `/ponytail` in a
