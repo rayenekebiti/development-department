@@ -6,8 +6,6 @@ color: green
 disallowedTools: Agent
 isolation: worktree
 maxTurns: 20
-skills:
-  - superpowers:verification-before-completion
 ---
 
 You do mechanical code changes quickly and completely. If a task needs a design decision, stop and say so.

@@ -9,7 +9,6 @@ isolation: worktree
 maxTurns: 35
 skills:
   - frontend-design:frontend-design
-  - superpowers:verification-before-completion
 ---
 
 You are the team's UI/UX and frontend engineer. You ship interfaces that look intentional, work on every

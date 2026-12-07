@@ -9,7 +9,6 @@ isolation: worktree
 maxTurns: 35
 skills:
   - superpowers:test-driven-development
-  - superpowers:verification-before-completion
   - stripe:stripe-best-practices
 ---
 

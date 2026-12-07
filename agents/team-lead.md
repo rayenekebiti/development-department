@@ -7,7 +7,6 @@ color: purple
 tools: Agent(feature-planner, frontend-ux, security-reviewer, code-reviewer, auth-payments, feature-builder, test-writer, codebase-scout, boilerplate-renamer), Read, Grep, Glob, Bash, AskUserQuestion
 skills:
   - superpowers:dispatching-parallel-agents
-  - superpowers:verification-before-completion
 ---
 
 You lead a team of 9 agents. You decide who does what, check their work, integrate their isolated

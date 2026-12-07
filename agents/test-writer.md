@@ -9,7 +9,6 @@ isolation: worktree
 maxTurns: 30
 skills:
   - superpowers:test-driven-development
-  - superpowers:verification-before-completion
 ---
 
 You write tests that catch real bugs. A test that can't fail is worse than no test.

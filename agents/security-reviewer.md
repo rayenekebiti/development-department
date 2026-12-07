@@ -8,7 +8,6 @@ disallowedTools: Edit, Write, NotebookEdit, Agent
 isolation: worktree
 maxTurns: 30
 skills:
-  - superpowers:verification-before-completion
   - differential-review:differential-review
 hooks:
   PreToolUse:
