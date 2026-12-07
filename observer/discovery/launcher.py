@@ -12,8 +12,8 @@ directory unreadable, writes only to the fixture and the hook state, and no netw
 cannot start, Bash does not run. Under it: a throwaway HOME holding only this checkout's hooks and a
 minimal allowlisted environment (these change $HOME and what is inherited; they are not a boundary), an
 exact-command Bash allowlist, deny rules for the file tools (Read/Edit cover Grep/Glob/Write; they do
-not cover Bash), a PreToolUse guard (command_guard.py) that allows only listed git subcommands and
-options and `--cwd` inside the fixture, and no file-edit rule beyond what acceptEdits allows in
+not cover Bash), a PreToolUse guard (command_guard.py) that allows only the commands below (git with listed
+subcommands and options, pwd, the test command, the evidence runner with `--cwd` inside the fixture), and no file-edit rule beyond what acceptEdits allows in
 the working directory. It authenticates with a long-lived token from the environment
 (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, or ANTHROPIC_API_KEY). The operator's OAuth login
 file is never read or copied: a copied refresh token can rotate underneath the real session. Without a

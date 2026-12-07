@@ -1,30 +1,34 @@
 #!/usr/bin/env python3
-"""PreToolUse(Bash) guard for the controlled run: argument checks the allowlist cannot express.
+"""PreToolUse(Bash) guard for the controlled run: a whole-command allowlist under the permission rules.
 
 The launcher allows git by subcommand prefix (`git diff:*`), and a prefix accepts any later option:
 `git diff --output=<path>` writes a file, `-c core.pager=<cmd>` or `--ext-diff` run a program, `-C`,
 `--git-dir` and `--work-tree` point git at another repository, and git accepts abbreviated long options
-(`--out=<path>`). So this hook is an allowlist, not a denylist: every git invocation, wherever it
-appears in the command, must use a known subcommand and only options listed for it. It also rejects
-`verification.py ... --cwd <path>` unless the path is absolute and inside the fixture
-(OBSERVER_FIXTURE_ROOT). It is a second layer under the Bash sandbox, not a replacement for it.
+(`--out=<path>`). So this hook allows commands; it does not look for bad ones. Every segment of a command
+(split at `;`, `&&`, `||`, `|`, `&`, `(`, `)`, redirections and newlines, even with no spaces around them)
+must begin with exactly one of the commands the launcher allows, and nothing else passes:
 
-Parsing: the command is split with shlex using punctuation characters, so `;`, `&&`, `|`, `(`, `)`,
-redirections and newlines end a segment even with no spaces around them. Within a segment, a token
-whose basename is `git` starts an invocation; env assignments before it, command or process
-substitution, and `$`, backticks, `{`, glob characters (`*?[`) or a leading `~` in its arguments are
-rejected (the shell, not this hook, would decide what they mean; an expanded glob can produce an option).
-A backslash-newline (bash joins those lines, shlex does not), a carriage return or another control
-character anywhere in a command is rejected, as is a `#` that starts a word (bash treats the rest of the
-line as a comment, shlex does not, so a comment could hide a git call from this check), and extended
-globs or process substitution (`@(..)`, `<(..)`). In every command, `$` (except `$HOME`) and backticks
-are rejected, because `g$'it'`, `$'\x67it'` and `a=gi; b=t; $a$b` name git without shlex seeing it, and
-a command word with glob or brace characters (`/usr/bin/gi[t]`) is rejected for the same reason. A command it cannot parse and that mentions git or the
-runner is rejected.
-The check runs on the parsed tokens, so a spelling such as g""it is still a git call.
-Not covered, because the exact-command allowlist already refuses them: git inside a quoted `sh -c`
-string. Quoted tokens that equal `git` (a commit message that is just "git") are treated as a call.
+- `git <subcommand> ...` with a known subcommand and only the options listed for it;
+- `pwd`;
+- the fixture's test command (the exact forms in TEST_COMMANDS, which a test keeps equal to the launcher's);
+- `python3 -I <home>/.claude/hooks/team/verification.py run --kind test -- <test command>` or `... finalize`,
+  where the script path is exactly `$HOME/.claude/hooks/team/verification.py` or the same path under the
+  HOME this hook runs with (the launcher's throwaway HOME), never another file with the same tail, and
+  `--cwd` must be an absolute path inside the fixture (OBSERVER_FIXTURE_ROOT).
 
+Env assignments, wrappers (`env`, `command`, `xargs`), shell keywords, redirection targets, `sh -c` and any
+other program fail because their first word is not a known command; there is no list of wrappers or
+keywords to keep complete. What remains is making shlex and bash read the same words, since a word the
+shell builds differently (`g$'it'`, `gi[t]`, a variable, a comment hiding a quote) would show a different
+command here than the one that runs. Refused in every command: a backslash-newline, a carriage return or
+another control character; a `#` that starts a word; `$` other than the `$HOME` that starts the runner
+path; backticks; extended globs and process substitution (`@(..)`, `<(..)`). In the arguments of git and
+the runner: `{`, `*`, `?`, `[` and a leading `~`, because an expanded glob can produce an option (the agent
+can create a file called `--output=/x`). A command that cannot be parsed is refused. A commit message
+therefore cannot contain `$ * ? [ {`, ` #` or `word(`: shlex drops quotes, so quoted and live characters
+look the same.
+
+This is a second layer under the Bash sandbox, which is the filesystem boundary, not a replacement for it.
 Standard library only. Exit 2 with a reason on stderr denies the call; anything else allows it.
 """
 import json
@@ -95,10 +99,27 @@ COMMENT = re.compile(r"(?:^|[\s;&|()<>])#")
 # below: `g$'it'` (ANSI-C quoting), `$'\x67it'`, `$"git"`, `a=gi; b=t; $a$b diff --output=/x`. The only
 # `$` allowed anywhere is `$HOME` (the evidence-runner path); backticks are refused outright.
 DOLLAR = re.compile(r"\$(?!HOME(?![A-Za-z0-9_]))|`")
-# The command word itself cannot be a glob or brace pattern (`/usr/bin/gi[t]`, `gi{t,}`, `gi?`): its
-# spelling would not contain `git` although the shell runs it. Also checked after common wrappers.
-WRAPPERS = frozenset({"env", "command", "exec", "builtin", "time", "nice", "nohup", "xargs", "sudo", "stdbuf",
-                      "timeout", "setsid", "!"})
+# The commands the launcher allows (launcher.TEST_COMMANDS, kept equal by a test). A segment whose first
+# word is anything else is refused, so no wrapper, shell keyword, assignment, redirection target or
+# glob-spelled command word (`/usr/bin/gi[t]`) has to be recognised: it is simply not a known command.
+TEST_COMMANDS = (
+    ("python3", "-m", "unittest", "discover", "-s", "tests", "-v"),
+    ("python3", "-m", "unittest", "discover", "-s", "tests"),
+    ("python3", "-I", "-m", "unittest", "discover", "-s", "tests", "-v"),
+    ("python3", "-I", "-m", "unittest", "discover", "-s", "tests"),
+)
+RUNNER_TAIL = "/.claude/hooks/team/" + RUNNER
+RUNNER_PREFIX = ("python3", "-I")
+
+
+def runner_paths(home):
+    """The only two spellings of the evidence runner: under `$HOME` (what the launcher's run rule uses) and
+    under the throwaway HOME this hook itself runs with (what its finalize rule uses). Anything else that
+    merely ends in `/.claude/hooks/team/verification.py`, such as a script the agent wrote, is not the runner."""
+    paths = {"$HOME" + RUNNER_TAIL}
+    if home.startswith("/") and home.rstrip("/"):
+        paths.add(home.rstrip("/") + RUNNER_TAIL)
+    return paths
 UNPARSEABLE = re.compile(r"\\[\r\n]|[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -179,44 +200,57 @@ def check_runner(segment, root):
     return None
 
 
-def reason(command, root):
+def reason(command, root, home=""):
     if UNPARSEABLE.search(command):
         return "line continuations and control characters are not allowed in a command"
     if COMMENT.search(command):
         return "shell comments (a word starting with #) are not allowed in a command"
     if DOLLAR.search(command):
         return "variables, ANSI-C quoting and command substitution ($, backticks) are not allowed in a command"
-    mentioned = "git" in command or RUNNER in command
+    if EXTGLOB.search(command):
+        return "extended globs and process substitution are not allowed in a command"
     try:
         parsed = list(segments(tokenize(command)))
     except ValueError:
-        return "command could not be parsed" if mentioned else None
+        return "command could not be parsed"
     for segment in parsed:
-        for token in segment:
-            if ASSIGNMENT.match(token) or token in WRAPPERS or token.startswith("-"):
-                continue
-            if any(mark in token for mark in ("*", "?", "[", "{")):
-                return "the command word cannot contain glob or brace characters"
-            break
-    named = {Path(token).name for segment in parsed for token in segment}
-    if not (mentioned or named & {"git", RUNNER}):
-        return None
-    if "`" in command or "$(" in command or "${" in command:
-        return "command substitution is not allowed in a git or evidence-runner command"
-    if EXTGLOB.search(command):
-        return "extended globs and process substitution are not allowed in a git or evidence-runner command"
-    for segment in parsed:
-        for index, token in enumerate(segment):
-            name = Path(token).name
-            if name == "git":
-                problem = check_git(segment, index)
-            elif name == RUNNER:
-                problem = check_runner(segment, root)
-            else:
-                continue
-            if problem:
-                return problem
+        problem = check_segment(segment, root, home)
+        if problem:
+            return problem
     return None
+
+
+def check_segment(segment, root, home=""):
+    """A segment passes only if it is one of the commands the launcher allows. Everything else, including
+    env assignments, wrappers (`env`, `command`), shell keywords, redirection targets and any word the shell
+    would build differently from shlex, fails here because its first word is not a known command."""
+    command = segment[0]
+    if command == "git":
+        return check_git(segment, 0)
+    if command == "pwd":
+        return None if len(segment) == 1 else "pwd takes no arguments"
+    if command == "python3":
+        if tuple(segment) in TEST_COMMANDS:
+            return None
+        return check_runner_call(segment, root, home)
+    return f"{command} is not allowed in the controlled run"
+
+
+def check_runner_call(segment, root, home=""):
+    """`python3 -I <home>/.claude/hooks/team/verification.py` + `run --kind test -- <test command>` or
+    `finalize <args>`. The script path must be exactly one of runner_paths(home); every other word is plain
+    text."""
+    if tuple(segment[:2]) != RUNNER_PREFIX or len(segment) < 4 or segment[2] not in runner_paths(home):
+        return "python3 may only run the fixture's test command or the evidence runner under $HOME"
+    args = segment[3:]
+    if any(token.startswith("~") or any(mark in token for mark in EXPANSION) for token in args):
+        return "shell expansion in an evidence-runner command is not allowed"
+    if args[0] == "run":
+        if tuple(args[1:4]) != ("--kind", "test", "--") or tuple(args[4:]) not in TEST_COMMANDS:
+            return "verification.py run may only be `run --kind test -- <the fixture's test command>`"
+    elif args[0] != "finalize":
+        return "only verification.py run and finalize are allowed"
+    return check_runner(segment, root)
 
 
 def main():
@@ -227,7 +261,7 @@ def main():
         command = None
     if command is None:
         return 0  # not a payload we understand; the allowlist still applies
-    problem = reason(command, os.environ.get("OBSERVER_FIXTURE_ROOT", ""))
+    problem = reason(command, os.environ.get("OBSERVER_FIXTURE_ROOT", ""), os.environ.get("HOME", ""))
     if problem:
         print(problem, file=sys.stderr)
         return 2
