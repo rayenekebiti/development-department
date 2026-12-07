@@ -6,11 +6,11 @@ stops only when it needs something from you.
 
 | # | Agent | Model | Owns | Preloaded skills | Edits code? |
 |---|-------|-------|------|------------------|-------------|
-| 1 | `feature-planner` | Opus (high) | Request → approved plan | superpowers: brainstorming, writing-plans | Plan files only |
+| 1 | `feature-planner` | Opus (medium) | Request → approved plan | superpowers: brainstorming, writing-plans | Plan files only |
 | 2 | `frontend-ux` | Sonnet (high) | Presentation layer | frontend-design, superpowers: verification | UI code |
-| 3 | `security-reviewer` | Opus (xhigh) | Exploitable vulnerabilities | superpowers: verification, differential-review | No |
+| 3 | `security-reviewer` | Opus (high) | Exploitable vulnerabilities | superpowers: verification, differential-review | No |
 | 4 | `code-reviewer` | Opus (high) | Correctness of a diff | superpowers: requesting-code-review, verification | No |
-| 5 | `auth-payments` | Opus (high) | Identity, access, money | superpowers: TDD, verification, stripe-best-practices | Auth/payment code |
+| 5 | `auth-payments` | Opus (medium) | Identity, access, money | superpowers: TDD, verification, stripe-best-practices | Auth/payment code |
 | 6 | `feature-builder` | Sonnet | Application logic, one step | **ponytail**, superpowers: TDD, verification | App code |
 | 7 | `test-writer` | Sonnet | Coverage beyond the first test | superpowers: TDD, verification | Test files only |
 | 8 | `codebase-scout` | Haiku | Where things are | superpowers: verification | No |

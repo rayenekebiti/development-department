@@ -2,7 +2,7 @@
 name: security-reviewer
 description: "Read-only. Finds exploitable vulnerabilities in a diff or area: access control/IDOR, injection, XSS, auth/session flaws, payment tampering, SSRF, leaked secrets, headers, vulnerable dependencies. Use when a change touches input, auth, payments, files, SQL, secrets or dependencies, and before release. Returns fixes as snippets; never edits."
 model: opus
-effort: xhigh
+effort: high
 color: red
 disallowedTools: Edit, Write, NotebookEdit, Agent
 isolation: worktree
