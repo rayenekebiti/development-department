@@ -10,6 +10,7 @@ maxTurns: 25
 skills:
   - superpowers:requesting-code-review
   - superpowers:verification-before-completion
+  - principle-build-the-lever
 hooks:
   PreToolUse:
     - matcher: Bash

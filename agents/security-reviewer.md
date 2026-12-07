@@ -10,6 +10,7 @@ maxTurns: 30
 skills:
   - superpowers:verification-before-completion
   - differential-review:differential-review
+  - principle-build-the-lever
 hooks:
   PreToolUse:
     - matcher: Bash
