@@ -164,7 +164,7 @@ class GitOptionTest(unittest.TestCase):
         for rule in launcher.bash_rules("/tmp/h"):
             command = rule[:-2] + " --evidence abc" if rule.endswith(":*") and "verification.py" in rule \
                 else rule[:-2] if rule.endswith(":*") else rule
-            self.assertIsNone(command_guard.reason(command, "/tmp/fixture"), command)
+            self.assertIsNone(command_guard.reason(command, "/tmp/fixture", "/tmp/h"), command)
 
     def test_the_allowed_test_commands_match_the_launcher(self):
         sys.path.insert(0, str(GUARD.parent))
@@ -181,45 +181,63 @@ class RunnerCwdTest(unittest.TestCase):
         (self.root / "wt").mkdir(parents=True)
         self.runner = "python3 -I /h/.claude/hooks/team/verification.py"
 
+    def reason(self, command, root):
+        return command_guard.reason(command, root, "/h")  # /h is the throwaway HOME the hook runs with
+
+    def test_only_the_throwaway_homes_runner_counts_as_the_runner(self):
+        # a script the agent wrote can have the same tail; only $HOME/... and <this HOME>/... are the runner
+        for path in ("/tmp/evil/.claude/hooks/team/verification.py", "/h2/.claude/hooks/team/verification.py",
+                     "/h/../tmp/.claude/hooks/team/verification.py", "/h/x/.claude/hooks/team/verification.py",
+                     "/.claude/hooks/team/verification.py", "$HOME/../x/.claude/hooks/team/verification.py",
+                     "/h//.claude/hooks/team/verification.py", "./.claude/hooks/team/verification.py"):
+            self.assertTrue(self.reason(f"python3 -I {path} finalize", str(self.root)), path)
+        for path in ("/h/.claude/hooks/team/verification.py", "$HOME/.claude/hooks/team/verification.py"):
+            self.assertIsNone(self.reason(f"python3 -I {path} finalize", str(self.root)), path)
+        # without a usable HOME only the $HOME spelling passes
+        for home in ("", "relative", "/"):
+            self.assertTrue(command_guard.reason(f"{self.runner} finalize", str(self.root), home))
+            self.assertIsNone(command_guard.reason(
+                "python3 -I $HOME/.claude/hooks/team/verification.py finalize", str(self.root), home))
+
     def test_cwd_inside_the_fixture_passes(self):
         for target in (self.root, self.root / "wt", self.root / "wt" / "new"):
-            self.assertIsNone(command_guard.reason(f"{self.runner} finalize --cwd {target}", str(self.root)))
-            self.assertIsNone(command_guard.reason(f"{self.runner} finalize --cwd={target}", str(self.root)))
+            self.assertIsNone(self.reason(f"{self.runner} finalize --cwd {target}", str(self.root)))
+            self.assertIsNone(self.reason(f"{self.runner} finalize --cwd={target}", str(self.root)))
 
     def test_cwd_outside_the_fixture_is_rejected(self):
         for target in (self.root.parent, "/tmp", "/", "~", str(self.root / ".." / "x"), str(self.root) + "-other"):
             # argparse accepts any unambiguous prefix of --cwd, so --c and --cw count
             for form in ("--cwd {}", "--cwd={}", "--cw {}", "--c {}", "--cw={}"):
                 command = f"{self.runner} finalize " + form.format(target)
-                self.assertTrue(command_guard.reason(command, str(self.root)), command)
+                self.assertTrue(self.reason(command, str(self.root)), command)
 
     def test_cwd_must_be_a_plain_absolute_path(self):
         # the shell would expand these before the runner sees them, so the hook cannot tell where they point
         for value in ("$HOME", "${HOME}", "~", "~/x", "relative", ".", "$(pwd)", "`pwd`", str(self.root) + "/$X",
                       str(self.root) + "/*", str(self.root.parent) + "/[f]ixture", str(self.root) + "/w?"):
             command = f"{self.runner} finalize --cwd {value}"
-            self.assertTrue(command_guard.reason(command, str(self.root)), command)
+            self.assertTrue(self.reason(command, str(self.root)), command)
 
     def test_runner_is_found_in_compound_commands_and_with_a_home_variable_path(self):
-        self.assertTrue(command_guard.reason(f"echo a\n{self.runner} finalize --cwd /tmp", str(self.root)))
-        self.assertTrue(command_guard.reason(f"true;{self.runner} finalize --cwd /tmp", str(self.root)))
+        self.assertTrue(self.reason(f"echo a\n{self.runner} finalize --cwd /tmp", str(self.root)))
+        self.assertTrue(self.reason(f"true;{self.runner} finalize --cwd /tmp", str(self.root)))
         home_runner = 'python3 -I "$HOME"/.claude/hooks/team/verification.py'
-        self.assertIsNone(command_guard.reason(f"{home_runner} finalize --cwd {self.root}", str(self.root)))
-        self.assertTrue(command_guard.reason(f"{home_runner} finalize --cwd /tmp", str(self.root)))
+        self.assertIsNone(self.reason(f"{home_runner} finalize --cwd {self.root}", str(self.root)))
+        self.assertTrue(self.reason(f"{home_runner} finalize --cwd /tmp", str(self.root)))
 
     def test_cwd_is_rejected_when_the_root_is_unknown_or_the_value_missing(self):
-        self.assertTrue(command_guard.reason(f"{self.runner} finalize --cwd /tmp/x", ""))
-        self.assertTrue(command_guard.reason(f"{self.runner} finalize --cwd", str(self.root)))
+        self.assertTrue(self.reason(f"{self.runner} finalize --cwd /tmp/x", ""))
+        self.assertTrue(self.reason(f"{self.runner} finalize --cwd", str(self.root)))
 
     def test_runner_run_only_wraps_the_fixture_test_command(self):
         runner = self.runner
         for wrapped in ("python3 -m unittest discover -s tests", "python3 -I -m unittest discover -s tests -v"):
-            self.assertIsNone(command_guard.reason(f"{runner} run --kind test -- {wrapped}", str(self.root)))
+            self.assertIsNone(self.reason(f"{runner} run --kind test -- {wrapped}", str(self.root)))
         for tail in ("run --kind test -- sh -c x", "run --kind lint -- python3 -m unittest discover -s tests",
                      "run --kind test -- python3 -c x", "run --kind test python3 -m unittest discover -s tests",
                      "run --kind test -- python3 -m unittest discover -s tests; sh", "init", "",
                      "run --kind test -- python3 -m unittest discover -s *"):
-            self.assertTrue(command_guard.reason(f"{runner} {tail}", str(self.root)), tail)
+            self.assertTrue(self.reason(f"{runner} {tail}", str(self.root)), tail)
 
     def test_runner_path_and_arguments_are_plain_words(self):
         for command in (
@@ -232,10 +250,10 @@ class RunnerCwdTest(unittest.TestCase):
             "python3 -I /elsewhere/verification.py finalize",
             "python3 -I $HOME/.claude/hooks/team/verification.py",
         ):
-            self.assertTrue(command_guard.reason(command, str(self.root)), command)
+            self.assertTrue(self.reason(command, str(self.root)), command)
 
     def test_runner_without_cwd_passes(self):
-        self.assertIsNone(command_guard.reason(f"{self.runner} finalize --evidence abc", str(self.root)))
+        self.assertIsNone(self.reason(f"{self.runner} finalize --evidence abc", str(self.root)))
 
 
 class HookProtocolTest(unittest.TestCase):
@@ -248,6 +266,15 @@ class HookProtocolTest(unittest.TestCase):
         result = self.run_guard(json.dumps({"tool_input": {"command": "git diff --output=/tmp/x"}}))
         self.assertEqual(result.returncode, 2)
         self.assertIn("--output", result.stderr)
+
+    def test_runner_path_is_checked_against_the_hooks_own_home(self):
+        payload = json.dumps({"tool_input": {"command":
+                                             "python3 -I /h/.claude/hooks/team/verification.py finalize"}})
+        for home, code in (("/h", 0), ("/other", 2)):
+            env = {**os.environ, "HOME": home}
+            result = subprocess.run([sys.executable, "-I", str(GUARD)], input=payload, capture_output=True,
+                                    text=True, env=env)
+            self.assertEqual(result.returncode, code, home)
 
     def test_allowed_command_and_unreadable_payload_exit_zero(self):
         self.assertEqual(self.run_guard(json.dumps({"tool_input": {"command": "git status"}})).returncode, 0)

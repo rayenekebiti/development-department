@@ -12,7 +12,9 @@ must begin with exactly one of the commands the launcher allows, and nothing els
 - `pwd`;
 - the fixture's test command (the exact forms in TEST_COMMANDS, which a test keeps equal to the launcher's);
 - `python3 -I <home>/.claude/hooks/team/verification.py run --kind test -- <test command>` or `... finalize`,
-  where `--cwd` must be an absolute path inside the fixture (OBSERVER_FIXTURE_ROOT).
+  where the script path is exactly `$HOME/.claude/hooks/team/verification.py` or the same path under the
+  HOME this hook runs with (the launcher's throwaway HOME), never another file with the same tail, and
+  `--cwd` must be an absolute path inside the fixture (OBSERVER_FIXTURE_ROOT).
 
 Env assignments, wrappers (`env`, `command`, `xargs`), shell keywords, redirection targets, `sh -c` and any
 other program fail because their first word is not a known command; there is no list of wrappers or
@@ -106,8 +108,18 @@ TEST_COMMANDS = (
     ("python3", "-I", "-m", "unittest", "discover", "-s", "tests", "-v"),
     ("python3", "-I", "-m", "unittest", "discover", "-s", "tests"),
 )
-RUNNER_SUFFIX = "/.claude/hooks/team/" + RUNNER
+RUNNER_TAIL = "/.claude/hooks/team/" + RUNNER
 RUNNER_PREFIX = ("python3", "-I")
+
+
+def runner_paths(home):
+    """The only two spellings of the evidence runner: under `$HOME` (what the launcher's run rule uses) and
+    under the throwaway HOME this hook itself runs with (what its finalize rule uses). Anything else that
+    merely ends in `/.claude/hooks/team/verification.py`, such as a script the agent wrote, is not the runner."""
+    paths = {"$HOME" + RUNNER_TAIL}
+    if home.startswith("/") and home.rstrip("/"):
+        paths.add(home.rstrip("/") + RUNNER_TAIL)
+    return paths
 UNPARSEABLE = re.compile(r"\\[\r\n]|[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -188,7 +200,7 @@ def check_runner(segment, root):
     return None
 
 
-def reason(command, root):
+def reason(command, root, home=""):
     if UNPARSEABLE.search(command):
         return "line continuations and control characters are not allowed in a command"
     if COMMENT.search(command):
@@ -202,13 +214,13 @@ def reason(command, root):
     except ValueError:
         return "command could not be parsed"
     for segment in parsed:
-        problem = check_segment(segment, root)
+        problem = check_segment(segment, root, home)
         if problem:
             return problem
     return None
 
 
-def check_segment(segment, root):
+def check_segment(segment, root, home=""):
     """A segment passes only if it is one of the commands the launcher allows. Everything else, including
     env assignments, wrappers (`env`, `command`), shell keywords, redirection targets and any word the shell
     would build differently from shlex, fails here because its first word is not a known command."""
@@ -220,20 +232,17 @@ def check_segment(segment, root):
     if command == "python3":
         if tuple(segment) in TEST_COMMANDS:
             return None
-        return check_runner_call(segment, root)
+        return check_runner_call(segment, root, home)
     return f"{command} is not allowed in the controlled run"
 
 
-def check_runner_call(segment, root):
+def check_runner_call(segment, root, home=""):
     """`python3 -I <home>/.claude/hooks/team/verification.py` + `run --kind test -- <test command>` or
-    `finalize <args>`. Only the script path may contain `$HOME`; every other word is plain text."""
-    if tuple(segment[:2]) != RUNNER_PREFIX or len(segment) < 4 or not segment[2].endswith(RUNNER_SUFFIX):
-        return "python3 may only run the fixture's test command or the evidence runner"
-    path, args = segment[2], segment[3:]
-    if not (path.startswith("/") or path.startswith("$HOME/")):
-        return "the evidence runner path must be absolute or start with $HOME/"
-    if any(mark in path.replace("$HOME/", "", 1) for mark in EXPANSION) or "~" in path:
-        return "the evidence runner path cannot contain shell expansion"
+    `finalize <args>`. The script path must be exactly one of runner_paths(home); every other word is plain
+    text."""
+    if tuple(segment[:2]) != RUNNER_PREFIX or len(segment) < 4 or segment[2] not in runner_paths(home):
+        return "python3 may only run the fixture's test command or the evidence runner under $HOME"
+    args = segment[3:]
     if any(token.startswith("~") or any(mark in token for mark in EXPANSION) for token in args):
         return "shell expansion in an evidence-runner command is not allowed"
     if args[0] == "run":
@@ -252,7 +261,7 @@ def main():
         command = None
     if command is None:
         return 0  # not a payload we understand; the allowlist still applies
-    problem = reason(command, os.environ.get("OBSERVER_FIXTURE_ROOT", ""))
+    problem = reason(command, os.environ.get("OBSERVER_FIXTURE_ROOT", ""), os.environ.get("HOME", ""))
     if problem:
         print(problem, file=sys.stderr)
         return 2

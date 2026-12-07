@@ -316,7 +316,10 @@ redirection prefix, a `HOME=` assignment), so the guard no longer looks for anyt
   redirections and newlines) must begin with one of the commands the launcher allows: `git` (below),
   `pwd` with no arguments, the fixture's test command (`python3 [-I] -m unittest discover -s tests [-v]`,
   kept equal to the launcher's list by a test), or `python3 -I <home>/.claude/hooks/team/verification.py`
-  with `run --kind test -- <test command>` or `finalize`. Any other first word is refused, so `env`,
+  with `run --kind test -- <test command>` or `finalize`. The script path must be exactly
+  `$HOME/.claude/hooks/team/verification.py` or that path under the HOME the hook itself runs with (the
+  throwaway HOME): a lookalike such as `/tmp/x/.claude/hooks/team/verification.py`, which the agent could
+  write, is refused. Any other first word is refused, so `env`,
   `command`, `time`, `xargs`, `sudo`, `if`, `while`, `eval`, `exec`, `nohup`, `sh -c`, `FOO=1 git ...`,
   `echo`, `ls` and redirection targets are refused without being on a list, and there is no list of
   wrappers or keywords to keep complete. `$HOME` is only meaningful inside the runner path, and an
