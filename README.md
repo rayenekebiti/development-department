@@ -37,7 +37,7 @@ The installer, at user scope (works in every project):
 2. Adds the hook entries to `~/.claude/settings.json` and sets `worktree.baseRef` to `head`, so an
    isolated agent starts from the latest integrated commit. Other settings and existing hook entries are kept.
 3. Sets Ponytail's `defaultMode` to `off` (see [Plugins](#plugins)).
-4. Adds 4 plugin marketplaces and installs 18 plugins, plus the `webapp-testing` skill.
+4. Adds 5 plugin marketplaces and installs 19 plugins, plus the `webapp-testing` skill.
 
 Use `./install.sh --no-plugins` to skip step 4. Any file it replaces is first copied to
 `~/.claude/backups/development-department-<time>/`. It is safe to run again.
@@ -314,6 +314,7 @@ normal session route work on its own, add this to a project's `CLAUDE.md` (or `~
 | code-reviewer | `pr-review-toolkit` | official |
 | auth-payments | `stripe` | official |
 | planner, builders | `context7` (docs MCP) | official |
+| on demand (any agent, or you) | `pstack` (Lauren Tan, MIT; includes `principle-build-the-lever`, a user-invoked skill) | `cursor/plugins` |
 | everyone | `guard-pack`, `protect-tests` (safety hooks) | `karanb192/claude-code-hooks` |
 | scout, planner, reviewers, renamer | CodeGraph (code graph MCP, optional) | `colbymchenry/codegraph` |
 

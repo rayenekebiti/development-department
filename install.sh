@@ -129,7 +129,7 @@ if [ "$WITH_PLUGINS" = 0 ]; then
   echo "6/6 Plugins skipped (--no-plugins). See README.md for the list."
 else
   echo "6/6 Plugin marketplaces and plugins"
-  for m in anthropics/claude-plugins-official trailofbits/skills DietrichGebert/ponytail karanb192/claude-code-hooks; do
+  for m in anthropics/claude-plugins-official trailofbits/skills DietrichGebert/ponytail karanb192/claude-code-hooks cursor/plugins; do
     claude plugin marketplace add "$m" >/dev/null 2>&1 || true   # already added is fine
   done
   if [ "$WITH_ASTRYX" = 1 ]; then
@@ -154,6 +154,7 @@ else
     ponytail@ponytail
     guard-pack@claude-code-hooks
     protect-tests@claude-code-hooks
+    pstack@cursor-plugins
   )
   if [ "$WITH_ASTRYX" = 1 ]; then
     PLUGINS+=(astryx@astryx)
