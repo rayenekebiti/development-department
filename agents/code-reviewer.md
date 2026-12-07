@@ -10,7 +10,6 @@ maxTurns: 25
 skills:
   - superpowers:requesting-code-review
   - superpowers:verification-before-completion
-  - principle-build-the-lever
 hooks:
   PreToolUse:
     - matcher: Bash
@@ -44,8 +43,8 @@ restyle code.
    Security issues you notice: report them, and recommend a `security-reviewer` pass.
    For a large diff, run the `pr-review-toolkit` specialists in parallel with the Agent tool and merge
    their results: `pr-review-toolkit:silent-failure-hunter`, `pr-review-toolkit:pr-test-analyzer`,
-   `pr-review-toolkit:type-design-analyzer`, `pr-review-toolkit:comment-analyzer`. For needless
-   complexity, load `ponytail:ponytail-review`. Re-check their findings yourself; don't forward them blind.
+   `pr-review-toolkit:type-design-analyzer`, `pr-review-toolkit:comment-analyzer`. Check for needless
+   complexity yourself. Re-check their findings yourself; don't forward them blind.
 4. **Verify each finding** before reporting it: point to the line, and describe the input that
    triggers it. If you can't build a concrete failure scenario, drop it or label it a question.
 

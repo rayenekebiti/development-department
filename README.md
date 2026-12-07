@@ -8,10 +8,10 @@ stops only when it needs something from you.
 |---|-------|-------|------|------------------|-------------|
 | 1 | `feature-planner` | Opus (medium) | Request → approved plan | superpowers: brainstorming, writing-plans | Plan files only |
 | 2 | `frontend-ux` | Sonnet (high) | Presentation layer | frontend-design, superpowers: verification | UI code |
-| 3 | `security-reviewer` | Opus (high) | Exploitable vulnerabilities | superpowers: verification, differential-review; principle-build-the-lever | No |
-| 4 | `code-reviewer` | Opus (high) | Correctness of a diff | superpowers: requesting-code-review, verification; principle-build-the-lever | No |
+| 3 | `security-reviewer` | Opus (high) | Exploitable vulnerabilities | superpowers: verification, differential-review | No |
+| 4 | `code-reviewer` | Opus (high) | Correctness of a diff | superpowers: requesting-code-review, verification | No |
 | 5 | `auth-payments` | Opus (medium) | Identity, access, money | superpowers: TDD, verification, stripe-best-practices | Auth/payment code |
-| 6 | `feature-builder` | Sonnet | Application logic, one step | **ponytail**, superpowers: TDD, verification | App code |
+| 6 | `feature-builder` | Sonnet | Application logic, one step | principle-build-the-lever, superpowers: TDD, verification | App code |
 | 7 | `test-writer` | Sonnet | Coverage beyond the first test | superpowers: TDD, verification | Test files only |
 | 8 | `codebase-scout` | Haiku | Where things are | superpowers: verification | No |
 | 9 | `boilerplate-renamer` | Haiku | Zero-logic changes | superpowers: verification | Mechanical only |
@@ -36,10 +36,9 @@ The installer, at user scope (works in every project):
    `~/.claude/tools/development-department/`, and the 6 hook scripts to `~/.claude/hooks/team/`.
 2. Adds the hook entries to `~/.claude/settings.json` and sets `worktree.baseRef` to `head`, so an
    isolated agent starts from the latest integrated commit. Other settings and existing hook entries are kept.
-3. Sets Ponytail's `defaultMode` to `off` (see [Plugins](#plugins)).
-4. Adds 4 plugin marketplaces and installs 18 plugins, plus the `webapp-testing` skill.
+3. Adds 3 plugin marketplaces and installs 17 plugins, plus the `webapp-testing` skill.
 
-Use `./install.sh --no-plugins` to skip step 4. Any file it replaces is first copied to
+Use `./install.sh --no-plugins` to skip step 3. Any file it replaces is first copied to
 `~/.claude/backups/development-department-<time>/`. It is safe to run again.
 
 ### Optional: Astryx
@@ -258,7 +257,7 @@ Each role owns one thing. Anything outside it goes to the named teammate.
 - **Done when:** the abuse-case tests pass, in test mode only.
 
 **6. `feature-builder`: application logic for one plan step**
-- **Owns:** APIs, services, data models, migrations, jobs, CLI commands, integrations. The smallest complete change (ponytail), test first.
+- **Owns:** APIs, services, data models, migrations, jobs, CLI commands, integrations. The smallest complete change, test first.
 - **Not its job:** UI (`frontend-ux`); auth or payments (`auth-payments`); pure renames (`boilerplate-renamer`); design decisions (`feature-planner`).
 - **Call when:** a plan step is assigned to it, or for a clear 1–2 file fix.
 - **Delivers:** changed files, plus test commands and their results.
@@ -307,7 +306,6 @@ normal session route work on its own, add this to a project's `CLAUDE.md` (or `~
 | frontend-ux | `frontend-design` | official |
 | frontend-ux (optional) | `astryx` (on-demand skill and CLI guidance) | `meta/astryx` |
 | frontend-ux, test-writer | `playwright` (browser MCP), `webapp-testing` skill | official, `anthropics/skills` |
-| feature-builder, code-reviewer | `ponytail` | `DietrichGebert/ponytail` |
 | security-reviewer | `claude-security`, `security-guidance` | official |
 | security-reviewer | `static-analysis`, `audit-context-building`, `differential-review`, `insecure-defaults`, `supply-chain-risk-auditor`, `variant-analysis` | `trailofbits/skills` |
 | test-writer | `property-based-testing` | `trailofbits/skills` |
@@ -318,11 +316,7 @@ normal session route work on its own, add this to a project's `CLAUDE.md` (or `~
 | scout, planner, reviewers, renamer | CodeGraph (code graph MCP, optional) | `colbymchenry/codegraph` |
 
 `principle-build-the-lever` (vendored in `skills/`, from Lauren Tan's pstack, MIT) is installed to
-`~/.claude/skills/`. Upstream marks it user-invoked only; this copy removes `disable-model-invocation`, so agents can load it on their own (it is also available as `/principle-build-the-lever`).
-
-**Ponytail is set to off by default.** Otherwise the plugin turns its mode on in every session and
-every agent. `feature-builder` still gets it because it preloads the skill. Type `/ponytail` in a
-session to turn it on there.
+`~/.claude/skills/` and preloaded by `feature-builder` only. Upstream marks it user-invoked only; this copy removes `disable-model-invocation`, so agents can load it on their own (it is also available as `/principle-build-the-lever`).
 
 `security-reviewer` is told not to use Semgrep; it uses the free scanners above when installed and lists
 missing ones under "not checked".
