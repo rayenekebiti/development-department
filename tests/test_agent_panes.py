@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hooks"))
@@ -191,6 +192,15 @@ class TmuxCase(unittest.TestCase):
         time.sleep(DELAY + 1)
         self.assertIn("back again", self.screen("a1"))
 
+    def test_reviving_the_agent_after_an_api_error_cancels_the_close(self):
+        self.hook("SubagentStart", "a1")
+        pane = self.panes()["a1"]
+        self.append("a1", entry("assistant", [{"type": "text", "text": "API Error"}], isApiErrorMessage=True))
+        self.assertTrue(wait_for(lambda: "closing in" in self.screen("a1")))
+        self.hook("SubagentStart", "a1")
+        time.sleep(DELAY + 1)
+        self.assertEqual(self.panes(), {"a1": pane})
+
     def test_lock_file_lives_in_a_per_user_directory(self):
         name = "agent-panes.lock"
         self.hook("SubagentStart", "a1")
@@ -276,6 +286,38 @@ class RenderCase(unittest.TestCase):
             self.assertNotIn(value[:6], render(line)[0])
         plain = "the token count and password field are checked"
         self.assertEqual(clean(plain), plain)
+
+    def test_secret_patterns_stay_fast_on_long_input(self):
+        from agent_panes import clean
+        for text in ("-" * 100000, "token" * 32000):
+            began = time.time()
+            clean(text)
+            self.assertLess(time.time() - began, 1, text[:10])
+
+    def test_keeps_counters_and_ordinary_words(self):
+        from agent_panes import clean
+        for text in ("max_tokens: 4096", '{"max_tokens": 4096}', "input_tokens=12", "TOKEN_LIMIT=5",
+                     "task_live_mode"):
+            self.assertEqual(clean(text), text)
+        value = "Zq9" * 12
+        for text in (f"ANTHROPIC_API_KEY={value}", f"access_token={value}", f"max_tokens={value}",
+                     "access_token=" + "12ab", "password=" + "1234", "token=" + "123456"):
+            self.assertTrue(clean(text).endswith("=[redacted]"), text)
+
+    def test_activity_arriving_just_before_the_early_close_is_not_killed(self):
+        import agent_panes
+        error = json.dumps(entry("assistant", [], isApiErrorMessage=True))
+        back = json.dumps(entry("assistant", []))
+        # first read, re-check before the kill, next read
+        reads = iter([([error], 1), ([back], 2), ([back], 2)])
+        with mock.patch.dict(os.environ, TMUX_PANE="%1"), mock.patch.object(sys, "stdout"), \
+                mock.patch.object(agent_panes, "tmux", return_value="") as tmux, \
+                mock.patch.object(agent_panes, "new_lines", lambda *_: next(reads, ([], 2))), \
+                mock.patch.object(agent_panes, "alive", side_effect=[True, True, False]) as alive:
+            agent_panes.view("/nonexistent", "%0", "t", "0", "60")
+        self.assertEqual(alive.call_count, 3)  # kept watching instead of closing
+        kills =[c.args for c in tmux.call_args_list if "kill-pane" in " ".join(c.args)]
+        self.assertEqual(kills, [("kill-pane", "-t", "%1")])  # only the one for the gone lead
 
     def test_renders_readable_lines_only(self):
         from agent_panes import render

@@ -357,7 +357,7 @@ nothing happens. Restart running sessions after installing, because hooks load a
 - Agent panes accept no input. To close one early, select it and press `prefix` + `x`.
 - If another `SubagentStop` hook blocks the stop, the pane stays (or reopens) until the real finish.
 - An API error (such as a rate limit) or a user interrupt closes the pane after the same delay, unless the
-  agent carries on.
+  agent writes again within the delay.
 - If a stop is never reported otherwise, the pane closes after 30 minutes without transcript activity.
 - On a small terminal, tmux has no room to split further and extra agents get no pane.
 - Obvious secrets (common key and token formats, bearer, password, secret and API key values) are shown as

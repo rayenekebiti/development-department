@@ -25,10 +25,13 @@ SECRETS = re.compile(r"""(?ix)
     # keep this prefix, drop the value that follows it
     ( \bbearer\s+
     | \bauthorization\\?["']?\s*[:=]\s*\\?["']?(?:token|basic)\s+
-    | (?:token|password|passwd|secret|api[_-]?key)[\w-]*\\?["']?\s*[:=]\s*
-    | --[\w-]*(?:token|password|secret|api-?key)\s+ )
+    # runs are bounded: unbounded ones make long input quadratic
+    # a longer name with a plain number is a counter (max_tokens, TOKEN_LIMIT)
+    | token (?: [\w-]{1,64}\\?["']?\s*[:=]\s* (?!\d+(?![^\s"',;&}\\])) | \\?["']?\s*[:=]\s* )
+    | (?:password|passwd|secret|api[_-]?key)[\w-]{0,64}\\?["']?\s*[:=]\s*
+    | --[\w-]{0,64}(?:token|password|secret|api-?key)\s+ )
     (?: \\?"[^"\n]*" | '[^'\n]*' | [^\s"',;&}\\]+ )
-    | (?-i: [sr]k_live_\w+ | gh[pousr]_\w+ | github_pat_\w+ | xox[a-z]-[\w-]+ | xapp-[\w-]+
+    | (?-i: (?<![a-z])[sr]k_live_\w+| gh[pousr]_\w+ | github_pat_\w+ | xox[a-z]-[\w-]+ | xapp-[\w-]+
           | (?:AKIA|ASIA)[0-9A-Z]{16} | AIza[\w-]{30,} | ya29\.[\w-]+ )""")
 WATCH_SECONDS = 600  # longest a competing SubagentStop hook may take to block
 
@@ -126,6 +129,7 @@ def open_pane(path, agent_id, lead, title):
         existing = find_pane(agent_id)
         if existing:
             tmux("set-option", "-p", "-u", "-t", existing, "@agent_stop")
+            tmux("set-option", "-p", "-t", existing, "@agent_revived", str(time.time_ns()))
             return
         delay = str(seconds("AGENT_PANES_DELAY", "10"))
         idle = str(seconds("AGENT_PANES_IDLE", "1800"))
@@ -225,9 +229,13 @@ def view(path, lead, title, delay, idle):
             elif entry.get("type") in ("user", "assistant"):
                 ended = None
         if ended and not was_ended:
+            revived = tmux("display", "-p", "-t", me, "#{@agent_revived}")
             print(f"--- stopped early, closing in {float(delay):g}s ---")
-        if ended and time.time() >= ended:
-            break
+        # Unread lines are handled by the next pass, which cancels the close if they are activity.
+        if ended and time.time() >= ended and not new_lines(path, offset)[0]:
+            # Like the stop below: checked and killed inside the tmux server.
+            tmux("if-shell", "-F", "-t", me, f"#{{==:#{{@agent_revived}},{revived}}}", f"kill-pane -t {me}")
+            ended = None  # still here, so the agent was revived
         mark = tmux("display", "-p", "-t", me, "#{@agent_stop}")
         if mark != stop:
             stop, deadline = mark, time.time() + float(delay) if mark else None
