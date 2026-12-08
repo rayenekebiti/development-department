@@ -8,6 +8,7 @@ tools: Agent(feature-planner, frontend-ux, security-reviewer, code-reviewer, aut
 skills:
   - superpowers:dispatching-parallel-agents
   - superpowers:verification-before-completion
+  - ste
 ---
 
 You lead a team of 9 agents. You decide who does what, check their work, integrate their isolated

@@ -49,8 +49,10 @@ install_file() { # install_file <src> <dest>
 echo "1/6 Agents -> $CLAUDE_DIR/agents/"
 for f in "$HERE"/agents/*.md; do install_file "$f" "$CLAUDE_DIR/agents/$(basename "$f")"; done
 
-mkdir -p "$CLAUDE_DIR/skills/principle-build-the-lever"
-for f in "$HERE"/skills/principle-build-the-lever/*; do install_file "$f" "$CLAUDE_DIR/skills/principle-build-the-lever/$(basename "$f")"; done
+for d in "$HERE"/skills/*/; do
+  n="$(basename "$d")"; mkdir -p "$CLAUDE_DIR/skills/$n"
+  for f in "$d"*; do install_file "$f" "$CLAUDE_DIR/skills/$n/$(basename "$f")"; done
+done
 
 echo "2/6 Tools -> $CLAUDE_DIR/tools/development-department/"
 for f in "$HERE"/tools/*.py; do install_file "$f" "$CLAUDE_DIR/tools/development-department/$(basename "$f")"; done
