@@ -356,11 +356,16 @@ nothing happens. Restart running sessions after installing, because hooks load a
 - Focus stays on your pane. Agent panes share a column that starts at 40% of your pane's width.
 - Agent panes accept no input. To close one early, select it and press `prefix` + `x`.
 - If another `SubagentStop` hook blocks the stop, the pane stays (or reopens) until the real finish.
-- If a stop is never reported, the pane closes after 30 minutes without transcript activity.
+- An API error (such as a rate limit) or a user interrupt closes the pane after the same delay, unless the
+  agent carries on.
+- If a stop is never reported otherwise, the pane closes after 30 minutes without transcript activity.
+- On a small terminal, tmux has no room to split further and extra agents get no pane.
+- Obvious secrets (common key and token formats, bearer, password, secret and API key values) are shown as
+  `[redacted]`. This is a best effort, not a guarantee.
 - Pane titles turn on `pane-border-status` for the window and leave it on. Undo it with
   `tmux set-option -w -u pane-border-status`.
 - `AGENT_PANES_DELAY` (default 10) and `AGENT_PANES_IDLE` (default 1800), in seconds, are read from the
-  environment `claude` starts in.
+  environment `claude` starts in. A value that is not a finite number of 0 or more means the default.
 
 ### Verification and CI acceptance
 

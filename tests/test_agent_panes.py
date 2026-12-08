@@ -37,12 +37,18 @@ class TmuxCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="panes-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.socket = str(self.tmp / "sock")
+        # The private server sits where a bare `tmux` looks under TMUX_TMPDIR, so no test reaches a real one.
+        sockets = self.tmp / f"tmux-{os.getuid()}"
+        sockets.mkdir(mode=0o700)
+        self.socket = str(sockets / "default")
         self.env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        (self.tmp / "run").mkdir(mode=0o700)
+        self.env.update(TMUX_TMPDIR=str(self.tmp), HOME=str(self.tmp / "home"),
+                        XDG_RUNTIME_DIR=str(self.tmp / "run"))
         self.tmux("-f", "/dev/null", "new-session", "-d", "-x", "200", "-y", "50", "sleep", "600")
         self.addCleanup(self.tmux, "kill-server")
         self.lead = self.tmux("display", "-p", "#{pane_id}")
-        self.env.update(TMUX=f"{self.socket},1,0", TMUX_PANE=self.lead, TMPDIR=str(self.tmp),
+        self.env.update(TMUX=f"{self.socket},1,0", TMUX_PANE=self.lead,
                         AGENT_PANES_DELAY=str(DELAY), AGENT_PANES_IDLE="60")
         self.session = self.tmp / "sess.jsonl"
 
@@ -161,9 +167,71 @@ class TmuxCase(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not self.panes()))
 
     def test_outside_tmux_does_nothing(self):
-        env = {k: v for k, v in self.env.items() if k != "TMUX_PANE"}
-        self.finish(self.popen(self.payload("SubagentStart", "a1"), env))
-        self.assertEqual(self.panes(), {})
+        for missing in ("TMUX", "TMUX_PANE"):
+            env = {k: v for k, v in self.env.items() if k != missing}
+            self.finish(self.popen(self.payload("SubagentStart", "a1"), env))
+            self.assertEqual(self.panes(), {}, missing)
+
+    def test_api_error_or_interrupt_without_a_stop_event_closes_the_pane(self):
+        ends = {"a1": entry("assistant", [{"type": "text", "text": "API Error: 429"}], isApiErrorMessage=True),
+                "a2": entry("user", [{"type": "text", "text": "[Request interrupted by user]"}]),
+                "a3": entry("user", "[Request interrupted by user for tool use]")}
+        for agent_id, last in ends.items():
+            self.hook("SubagentStart", agent_id)
+            began = time.time()
+            self.append(agent_id, last)
+            self.assertTrue(wait_for(lambda: agent_id not in self.panes()), agent_id)
+            self.assertGreaterEqual(time.time() - began, DELAY)
+
+    def test_activity_after_an_api_error_cancels_the_close(self):
+        self.hook("SubagentStart", "a1")
+        self.append("a1", entry("assistant", [{"type": "text", "text": "API Error"}], isApiErrorMessage=True))
+        self.assertTrue(wait_for(lambda: "closing in" in self.screen("a1")))
+        self.append("a1", entry("assistant", [{"type": "text", "text": "back again"}]))
+        time.sleep(DELAY + 1)
+        self.assertIn("back again", self.screen("a1"))
+
+    def test_lock_file_lives_in_a_per_user_directory(self):
+        name = "agent-panes.lock"
+        self.hook("SubagentStart", "a1")
+        self.assertTrue((self.tmp / "run" / name).exists())
+        del self.env["XDG_RUNTIME_DIR"]
+        self.hook("SubagentStart", "a2")
+        self.assertTrue((self.tmp / "home" / ".claude" / name).exists())
+        self.assertIn("a2", self.panes())
+
+    def test_invalid_delay_and_idle_fall_back_to_the_defaults(self):
+        for agent_id, bad in (("a1", "nan"), ("a2", "inf"), ("a3", "-1"), ("a4", "1; kill-server")):
+            self.env.update(AGENT_PANES_DELAY=bad, AGENT_PANES_IDLE=bad)
+            self.hook("SubagentStart", agent_id)
+            command = self.display(self.panes()[agent_id], "#{pane_start_command}")
+            self.assertRegex(command.replace('"', ""), r" 10\.0 1800\.0$", bad)
+
+    def test_watch_exits_when_the_lead_pane_or_server_is_gone(self):
+        self.append("a1", entry("assistant", [{"type": "text", "text": "done"}]))
+        for lead, socket in (("%99", self.socket), (self.lead, str(self.tmp / "no-server"))):
+            run = subprocess.run([sys.executable, "-I", str(SCRIPT), "watch", str(self.transcript("a1")), "0",
+                                  "a1", lead, "t"], env={**self.env, "TMUX": f"{socket},1,0"}, timeout=5)
+            self.assertEqual(run.returncode, 0)
+
+    def test_split_is_retried_when_the_chosen_pane_just_closed(self):
+        self.hook("SubagentStart", "a1")
+        real = shutil.which("tmux")
+        shim = self.tmp / "bin" / "tmux"
+        shim.parent.mkdir()
+        # Before the first split, kill the pane it targets (the last argument before "--").
+        shim.write_text(f"""#!/bin/sh
+if [ "$1" = split-window ] && [ ! -e {self.tmp}/raced ]; then
+    : > {self.tmp}/raced
+    for a; do [ "$a" = -- ] && break; target=$a; done
+    {real} kill-pane -t "$target"
+fi
+exec {real} "$@"
+""")
+        shim.chmod(0o755)
+        self.env["PATH"] = f"{shim.parent}:{self.env['PATH']}"
+        self.hook("SubagentStart", "a2")
+        self.assertEqual(sorted(self.panes()), ["a2"])
 
     def test_bad_input_never_fails_or_opens_anything(self):
         for stdin in ("", "not json", "[]", "{}", self.payload("SubagentStart", "../../etc/x"),
@@ -185,6 +253,29 @@ class RenderCase(unittest.TestCase):
         from agent_panes import clean
         dirty = "a\x1b[31mred\x1b[0m\x1b]52;c;ZXZpbA==\x07b\x1bPq\x1b\\c\x9b2Jd\r\x00\x08‮e\n\tf"
         self.assertEqual(clean(dirty), "aredbcde\n f")
+
+    def test_redacts_obvious_secrets(self):
+        from agent_panes import clean, render
+        fake = "Zq9" * 12  # keys are assembled here so that secret scanners ignore this file
+        secrets = ["sk_" + "live_" + fake, "rk_" + "live_" + fake, "gh" + "p_" + fake, "github_" + "pat_" + fake,
+                   "xox" + "b-1-" + fake, "AK" + "IA" + "ABCD" * 4, "AI" + "za" + fake, "ya" + "29." + fake]
+        for secret in secrets:
+            self.assertEqual(clean(f"use {secret} now"), "use [redacted] now")
+        self.assertEqual(clean("gh" + "p_\x1b[0m" + fake), "[redacted]")
+        value = "hunter" + "2value"
+        for text in (f"Authorization: Bearer {value}", f'{{"Authorization": "Bearer {value}"}}',
+                     f"Authorization: token {value}", f"password={value}", f"DB_PASSWORD: '{value}'",
+                     f'{{"api_key": "{value}"}}', f'{{\\"client_secret\\": \\"{value}\\"}}',
+                     f"GITHUB_TOKEN={value} make", f"--token {value}", f"?api-key={value}&x=1"):
+            out = clean(text)
+            self.assertNotIn(value, out, text)
+            self.assertIn("[redacted]", out, text)
+        for name, args in (("Bash", {"command": "x" * 130 + f" password={value}"}),
+                           ("Http", {"headers": {"Authorization": f"Bearer {value}"}})):
+            line = json.dumps(entry("assistant", [{"type": "tool_use", "name": name, "input": args}]))
+            self.assertNotIn(value[:6], render(line)[0])
+        plain = "the token count and password field are checked"
+        self.assertEqual(clean(plain), plain)
 
     def test_renders_readable_lines_only(self):
         from agent_panes import render
