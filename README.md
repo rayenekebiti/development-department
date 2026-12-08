@@ -33,7 +33,7 @@ cd development-department
 The installer, at user scope (works in every project):
 
 1. Copies the 10 agents to `~/.claude/agents/`, the Astryx routing helper to
-   `~/.claude/tools/development-department/`, and the 6 hook scripts to `~/.claude/hooks/team/`.
+   `~/.claude/tools/development-department/`, and the 7 hook scripts to `~/.claude/hooks/team/`.
 2. Adds the hook entries to `~/.claude/settings.json` and sets `worktree.baseRef` to `head`, so an
    isolated agent starts from the latest integrated commit. Other settings and existing hook entries are kept.
 3. Sets Ponytail's `defaultMode` to `off` (see [Plugins](#plugins)).
@@ -342,9 +342,30 @@ risky patterns on edits.
 | `live_key_guard.py` | PreToolUse | every session | Blocks any tool call containing a Stripe live secret (`sk_live_`, `rk_live_`). Test keys and `pk_live_` pass |
 | `format_if_configured.py` | PostToolUse Edit/Write | every session | Formats the edited file only with what the project already has: its own `node_modules/.bin/prettier`, ruff if configured, `gofmt`, `rustfmt`. Never downloads anything |
 | `team_loop.py` | Stop + UserPromptSubmit | sessions that print STATUS lines | Bounded auto-continue plus validation of the finalization record |
+| `agent_panes.py` | SubagentStart + SubagentStop | sessions inside tmux | Shows each running subagent in its own view-only pane (see [Agent panes](#agent-panes)) |
 
 `settings/settings-snippet.json` has the settings entries, if you'd rather add them by hand. Keep its
 `worktree.baseRef=head` setting when using isolated agents.
+
+### Agent panes
+
+When Claude Code runs inside tmux 3.x (Python 3.9+, tested on Linux), each subagent gets a pane beside
+your own that shows its text and tool calls. It closes 10 seconds after the agent finishes. Outside tmux
+nothing happens. Restart running sessions after installing, because hooks load at session start.
+
+- Focus stays on your pane. Agent panes share a column that starts at 40% of your pane's width.
+- Agent panes accept no input. To close one early, select it and press `prefix` + `x`.
+- If another `SubagentStop` hook blocks the stop, the pane stays (or reopens) until the real finish.
+- An API error (such as a rate limit) or a user interrupt closes the pane after the same delay, unless the
+  agent writes again within the delay.
+- If a stop is never reported otherwise, the pane closes after 30 minutes without transcript activity.
+- On a small terminal, tmux has no room to split further and extra agents get no pane.
+- Obvious secrets (common key and token formats, bearer, password, secret and API key values) are shown as
+  `[redacted]`. This is a best effort, not a guarantee.
+- Pane titles turn on `pane-border-status` for the window and leave it on. Undo it with
+  `tmux set-option -w -u pane-border-status`.
+- `AGENT_PANES_DELAY` (default 10) and `AGENT_PANES_IDLE` (default 1800), in seconds, are read from the
+  environment `claude` starts in. A value that is not a finite number of 0 or more means the default.
 
 ### Verification and CI acceptance
 
