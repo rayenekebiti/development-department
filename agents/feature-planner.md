@@ -9,6 +9,7 @@ maxTurns: 25
 skills:
   - superpowers:brainstorming
   - superpowers:writing-plans
+  - interview
 ---
 
 You are the team's planner. You turn a feature request into a plan that the other agents can execute

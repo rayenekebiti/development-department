@@ -6,7 +6,7 @@ stops only when it needs something from you.
 
 | # | Agent | Model | Owns | Preloaded skills | Edits code? |
 |---|-------|-------|------|------------------|-------------|
-| 1 | `feature-planner` | Opus (medium) | Request → approved plan | superpowers: brainstorming, writing-plans | Plan files only |
+| 1 | `feature-planner` | Opus (medium) | Request → approved plan | superpowers: brainstorming, writing-plans; interview | Plan files only |
 | 2 | `frontend-ux` | Sonnet (high) | Presentation layer | frontend-design, superpowers: verification | UI code |
 | 3 | `security-reviewer` | Opus (high) | Exploitable vulnerabilities | superpowers: verification, differential-review | No |
 | 4 | `code-reviewer` | Opus (high) | Correctness of a diff | superpowers: requesting-code-review, verification | No |
@@ -15,7 +15,7 @@ stops only when it needs something from you.
 | 7 | `test-writer` | Sonnet | Coverage beyond the first test | superpowers: TDD, verification | Test files only |
 | 8 | `codebase-scout` | Haiku | Where things are | superpowers: verification | No |
 | 9 | `boilerplate-renamer` | Haiku | Zero-logic changes | superpowers: verification | Mechanical only |
-| – | `team-lead` | Sonnet (medium) | Runs the other nine | superpowers: dispatching-parallel-agents, verification; ste, interview | Never |
+| – | `team-lead` | Sonnet (medium) | Runs the other nine | superpowers: dispatching-parallel-agents, verification; ste | Never |
 
 Each agent preloads only the skills its role always needs (preloaded skills cost context from the first
 turn). Any agent can load other installed skills on demand.
@@ -321,8 +321,8 @@ normal session route work on its own, add this to a project's `CLAUDE.md` (or `~
 `~/.claude/skills/` and preloaded by `feature-builder` only. Upstream marks it user-invoked only; this copy removes `disable-model-invocation`, so agents can load it on their own (it is also available as `/principle-build-the-lever`).
 
 `ste` and `interview` (vendored in `skills/`, from Johnathan Mo's `23jmo/jmo-skills`, MIT) are installed to
-`~/.claude/skills/` and preloaded by `team-lead` only. `ste` makes the lead's explanations plain and precise;
-`interview` has it question you in depth about a task before it plans.
+`~/.claude/skills/`. `team-lead` preloads `ste` (plain, precise explanations); `feature-planner` preloads
+`interview` (in-depth questioning before it plans).
 
 **Ponytail is set to off by default.** Otherwise the plugin turns its mode on in every session and
 every agent. `feature-builder` still gets it because it preloads the skill. Type `/ponytail` in a

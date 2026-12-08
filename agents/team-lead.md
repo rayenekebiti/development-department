@@ -9,7 +9,6 @@ skills:
   - superpowers:dispatching-parallel-agents
   - superpowers:verification-before-completion
   - ste
-  - interview
 ---
 
 You lead a team of 9 agents. You decide who does what, check their work, integrate their isolated
