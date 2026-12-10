@@ -148,7 +148,7 @@ def pause(session, message, state=None):
         save(session, paused)
     except OSError:
         pass
-    print(json.dumps({"systemMessage": message + " Reply to let it keep going."}))
+    print(json.dumps({"systemMessage": message + " Save a checkpoint with task_state.py checkpoint if needed; reply to let it keep going."}))
 
 
 def continue_work(session, next_step, error=None):
