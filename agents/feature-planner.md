@@ -2,7 +2,7 @@
 name: feature-planner
 description: "Turns a request into an approved plan: acceptance criteria and ordered one-commit steps, each with exact files, signatures, test command and owner agent. Use for a new feature, a change across 3+ files, or any design choice; skip for a clear 1-2 file fix. Never writes code."
 model: opus
-effort: high
+effort: medium
 color: purple
 disallowedTools: NotebookEdit
 maxTurns: 25

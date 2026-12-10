@@ -19,11 +19,23 @@
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/agent_panes.py hook", "timeout": 10 }
+        ]
+      }
+    ],
     "SubagentStop": [
       {
         "matcher": "^(feature-builder|test-writer|auth-payments|boilerplate-renamer|frontend-ux)$",
         "hooks": [
           { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/evidence_gate.py", "timeout": 60 }
+        ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/agent_panes.py hook", "timeout": 10 }
         ]
       }
     ],
