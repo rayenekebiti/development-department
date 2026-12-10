@@ -1,0 +1,6 @@
+{
+  "name": "development-department",
+  "displayName": "Development Department",
+  "version": "1.0.0",
+  "description": "10-agent development team (team-lead + 9 specialists) with bounded autonomy, worktree-bound evidence verification, and locked acceptance tests for Antigravity."
+}
