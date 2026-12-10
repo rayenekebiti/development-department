@@ -1,0 +1,83 @@
+{
+  "locked-test-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ./hooks/agy_locked_test_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "readonly-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ./hooks/agy_readonly_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "live-key-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file|mcp_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ./hooks/agy_live_key_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "format-on-write": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ./hooks/agy_format_if_configured.py",
+            "timeout": 40
+          }
+        ]
+      }
+    ]
+  },
+  "evidence-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -I ./hooks/agy_evidence_gate.py",
+        "timeout": 60
+      }
+    ]
+  },
+  "team-loop": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -I ./hooks/agy_team_loop.py reset",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -I ./hooks/agy_team_loop.py stop",
+        "timeout": 120
+      }
+    ]
+  }
+}

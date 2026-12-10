@@ -6,8 +6,6 @@ color: blue
 disallowedTools: Edit, Write, NotebookEdit, Agent
 isolation: worktree
 maxTurns: 15
-skills:
-  - superpowers:verification-before-completion
 hooks:
   PreToolUse:
     - matcher: Bash
