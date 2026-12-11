@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hooks"))
 import evidence_gate  # noqa: E402
 import team_loop  # noqa: E402
+import test_integrity  # noqa: E402
 import verification  # noqa: E402
 
 
@@ -22,6 +23,7 @@ class RepositoryCase(unittest.TestCase):
         self.repo = Path(self.temp.name) / "repo"
         self.evidence = Path(self.temp.name) / "evidence"
         self.loop = Path(self.temp.name) / "loop"
+        self.integrity = Path(self.temp.name) / "integrity"
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True)
         subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "tests@example.invalid"], check=True)
@@ -31,6 +33,7 @@ class RepositoryCase(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {
             "CLAUDE_TEAM_EVIDENCE_DIR": str(self.evidence),
             "TEAM_LOOP_STATE_DIR": str(self.loop),
+            "DD_TEST_INTEGRITY_DIR": str(self.integrity),
         })
         self.env.start()
 
@@ -377,6 +380,209 @@ class InstalledInvocation(unittest.TestCase):
         result = self.run_hook(str(ROOT / "hooks" / "team_loop.py"), "stop",
                                event={"session_id": "s", "last_assistant_message": "STATUS: VERIFIED"})
         self.assertEqual(json.loads(result.stdout)["decision"], "block")
+
+
+class TestIntegrityEnforcementTest(RepositoryCase):
+    def setUp(self):
+        super().setUp()
+        (self.repo / "app.py").write_text("def add(a, b):\n    return a + b\n")
+        tests_dir = self.repo / "tests"
+        tests_dir.mkdir(exist_ok=True)
+        (tests_dir / "test_one.py").write_text(
+            "import unittest\n"
+            "import app\n\n"
+            "class OneTest(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertEqual(app.add(2, 3), 5)\n"
+        )
+        (tests_dir / "test_two.py").write_text(
+            "import unittest\n"
+            "import app\n\n"
+            "class TwoTest(unittest.TestCase):\n"
+            "    def test_add_negative(self):\n"
+            "        self.assertEqual(app.add(-1, -2), -3)\n"
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "app.py", "tests"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "add tests"], check=True)
+        self.base_sha = subprocess.check_output(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()
+
+    def run_test_cmd(self, cmd):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return verification.run_check("test", cmd, str(self.repo))
+
+    def test_cheating_commands_are_rejected_before_execution(self):
+        bad_commands = [
+            ["true"],
+            ["echo", "ok"],
+            [sys.executable, "-c", "print('ok')"],
+            ["pytest", "-k", "test_add"],
+            ["pytest", "||", "true"],
+        ]
+        for cmd in bad_commands:
+            with self.subTest(cmd=cmd):
+                with self.assertRaises(verification.VerificationError):
+                    self.run_test_cmd(cmd)
+        self.assertEqual(list(self.evidence.glob("*.json")) if self.evidence.exists() else [], [])
+
+    def test_skipped_xfailed_and_zero_test_outputs_are_rejected(self):
+        (self.repo / "tests" / "test_skip.py").write_text(
+            "import unittest\n\n"
+            "class SkipTest(unittest.TestCase):\n"
+            "    @unittest.skip('later')\n"
+            "    def test_skipped(self):\n"
+            "        self.assertEqual(1, 1)\n"
+        )
+        skip_rec = self.run_test_cmd([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"])
+        self.assertGreater(skip_rec["test_summary"]["skipped"], 0)
+        with self.assertRaisesRegex(verification.VerificationError, "skipped"):
+            verification.validate_checks([skip_rec["id"]], verification.snapshot(str(self.repo)))
+
+        (self.repo / "tests" / "test_skip.py").write_text(
+            "import unittest\n\n"
+            "class XfailTest(unittest.TestCase):\n"
+            "    @unittest.expectedFailure\n"
+            "    def test_xfail(self):\n"
+            "        self.assertEqual(1, 2)\n"
+        )
+        xfail_rec = self.run_test_cmd([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"])
+        self.assertGreater(xfail_rec["test_summary"]["xfailed"], 0)
+        with self.assertRaisesRegex(verification.VerificationError, "xfailed"):
+            verification.validate_checks([xfail_rec["id"]], verification.snapshot(str(self.repo)))
+
+        (self.repo / "tests" / "test_skip.py").unlink()
+        zero_rec = self.run_test_cmd(
+            [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "nomatch_*.py"]
+        )
+        self.assertTrue(zero_rec["test_summary"]["empty_run"])
+        with self.assertRaises(verification.VerificationError):
+            verification.validate_checks([zero_rec["id"]], verification.snapshot(str(self.repo)))
+
+        zero_ok_rec = dict(zero_rec, exit_code=0, command_exit_code=0)
+        verification.write_record(zero_ok_rec)
+        with self.assertRaisesRegex(verification.VerificationError, "zero tests ran|empty"):
+            verification.validate_checks([zero_ok_rec["id"]], verification.snapshot(str(self.repo)))
+
+    def test_scoped_single_file_run_passes_gate_but_rejected_at_finalize(self):
+        scoped_rec = self.run_test_cmd([sys.executable, "-B", "-m", "unittest", "tests/test_one.py"])
+        self.assertTrue(scoped_rec["test_summary"]["scoped"])
+        self.assertEqual(self.gate(f"EVIDENCE: {scoped_rec['id']}"), "")
+        with self.assertRaisesRegex(verification.VerificationError, "scoped|full-suite"):
+            verification.finalize([scoped_rec["id"]], str(self.repo), False)
+
+        full_rec = self.run_test_cmd([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"])
+        self.assertFalse(full_rec["test_summary"]["scoped"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            final = verification.finalize([full_rec["id"]], str(self.repo), False)
+        self.assertTrue(final["test_integrity"]["ok"])
+        self.assertEqual(final["test_integrity"]["base_sha"], self.base_sha)
+
+    def test_weakened_diff_rejected_in_evidence_gate_finalize_and_team_loop(self):
+        test_file = self.repo / "tests" / "test_one.py"
+        test_file.write_text(
+            "import unittest\n"
+            "import app\n\n"
+            "class OneTest(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertTrue(True)\n"
+        )
+        ev = self.run_test_cmd([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"])
+
+        # 1. evidence_gate rejects weakened diff even with passing EVIDENCE, citing file:line.
+        gate_out = self.gate(f"EVIDENCE: {ev['id']}")
+        self.assertIn('"decision": "block"', gate_out)
+        self.assertIn("tests/test_one.py:6", gate_out)
+
+        # 2. evidence_gate also rejects VERIFICATION BLOCKED when weakened tests exist in worktree/cwd.
+        blocker_out = self.gate("VERIFICATION BLOCKED: test runner timed out on CI worker")
+        self.assertIn('"decision": "block"', blocker_out)
+        self.assertIn("tests/test_one.py:6", blocker_out)
+
+        # 3. evidence_gate detects committed weakening via record_subagent_base.
+        test_integrity.record_subagent_base("a1", str(self.repo), self.base_sha)
+        subprocess.run(["git", "-C", str(self.repo), "add", "tests/test_one.py"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "weaken test"], check=True)
+        ev_committed = self.run_test_cmd([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"])
+        committed_gate = self.gate(f"EVIDENCE: {ev_committed['id']}")
+        self.assertIn('"decision": "block"', committed_gate)
+        self.assertIn("tests/test_one.py:6", committed_gate)
+
+        # 4. finalize --base rejects committed weakening with file:line details.
+        with self.assertRaisesRegex(verification.VerificationError, r"tests/test_one\.py:6"):
+            verification.finalize([ev_committed["id"]], str(self.repo), False, base_sha=self.base_sha)
+
+        # 5. team_loop surfaces test-integrity failure cleanly when FINALIZED record's override is revoked.
+        ov = test_integrity.grant_override(
+            str(self.repo),
+            ["tests/test_one.py"],
+            "intentional spec update",
+            base_sha=self.base_sha,
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            final = verification.finalize([ev_committed["id"]], str(self.repo), False, base_sha=self.base_sha)
+        test_integrity.revoke_override(str(self.repo), ov["id"])
+        event = {
+            "session_id": "s-integrity",
+            "cwd": str(self.repo),
+            "last_assistant_message": f"FINALIZED: {final['id']}\nSTATUS: VERIFIED",
+        }
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            team_loop.on_stop(event)
+        loop_out = out.getvalue()
+        self.assertIn('"decision": "block"', loop_out)
+        self.assertIn("tests/test_one.py:6", loop_out)
+
+    def test_override_authorized_diff_passes_finalize_and_cli_base(self):
+        test_file = self.repo / "tests" / "test_one.py"
+        test_file.write_text(
+            "import unittest\n"
+            "import app\n\n"
+            "class OneTest(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertTrue(app.add(2, 3) > 0)\n"
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "tests/test_one.py"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "intentional weakening"], check=True)
+        ev = self.run_test_cmd([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"])
+
+        ov = test_integrity.grant_override(
+            str(self.repo),
+            ["tests/test_one.py"],
+            "approved tolerance change",
+            base_sha=self.base_sha,
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = verification.main(
+                ["finalize", "--evidence", ev["id"], "--cwd", str(self.repo), "--base", self.base_sha]
+            )
+        self.assertEqual(rc, 0)
+        final_id = verification.FINALIZED.search(out.getvalue()).group(1)
+        record = verification.load_record(final_id)
+        self.assertTrue(record["test_integrity"]["ok"])
+        self.assertEqual(record["test_integrity"]["base_sha"], self.base_sha)
+        self.assertEqual(record["test_integrity"]["active_overrides"], [ov["id"]])
+        self.assertGreaterEqual(record["test_integrity"]["overridden_count"], 1)
+
+        validated = verification.validate_final_message(
+            f"FINALIZED: {final_id}\nSTATUS: VERIFIED", str(self.repo)
+        )
+        self.assertEqual(validated["id"], final_id)
+
+    def test_synthetic_testless_repo_preserves_passthrough(self):
+        plain = Path(self.temp.name) / "plain"
+        plain.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(plain)], check=True)
+        subprocess.run(["git", "-C", str(plain), "config", "user.email", "t@e.invalid"], check=True)
+        subprocess.run(["git", "-C", str(plain), "config", "user.name", "T"], check=True)
+        (plain / "lib.py").write_text("X = 1\n")
+        subprocess.run(["git", "-C", str(plain), "add", "lib.py"], check=True)
+        subprocess.run(["git", "-C", str(plain), "commit", "-qm", "init"], check=True)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rec = verification.run_check("test", [sys.executable, "-c", "print('synthetic')"], str(plain))
+            final = verification.finalize([rec["id"]], str(plain), False)
+        self.assertTrue(final["test_integrity"]["ok"])
+        self.assertEqual(rec["test_summary"]["runner"], "synthetic")
 
 
 if __name__ == "__main__":

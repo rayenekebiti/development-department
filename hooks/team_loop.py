@@ -204,11 +204,17 @@ def on_stop(event):
     next_step = re.sub(r"^\s*next\s*:\s*", "", rest.strip(), flags=re.I).strip("* ")[:300]
 
     if status == "VERIFIED":
+        cwd = event.get("cwd") or os.getcwd()
         try:
-            verification.validate_final_message(msg, event.get("cwd") or ".", REQUIRE_CI)
+            verification.validate_final_message(msg, cwd, REQUIRE_CI)
         except verification.VerificationError as exc:
-            continue_work(session, "replace the unsupported VERIFIED claim with valid execution evidence",
-                          error=str(exc))
+            err_msg = str(exc)
+            next_action = (
+                "fix the test-integrity violation and re-finalize before claiming VERIFIED"
+                if "test integrity" in err_msg.lower()
+                else "replace the unsupported VERIFIED claim with valid execution evidence"
+            )
+            continue_work(session, next_action, error=err_msg)
             return
         clear(session)
         return

@@ -20,6 +20,15 @@ import tempfile
 import time
 import uuid
 
+# Settings run hooks with `python3 -I`, which leaves this directory off sys.path.
+_HOOKS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _HOOKS_DIR not in sys.path:
+    sys.path.insert(0, _HOOKS_DIR)
+try:
+    import test_integrity  # noqa: E402
+except ModuleNotFoundError:
+    test_integrity = None
+
 CHECK_KINDS = ("test", "typecheck", "lint", "build", "check")
 ID = re.compile(r"^[0-9a-f]{32}$")
 EVIDENCE = re.compile(r"\bEVIDENCE:\s*([0-9a-f]{32})\b")
@@ -116,10 +125,31 @@ def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
+def format_integrity_error(diff_report):
+    blocking = diff_report.get("blocking_findings") or []
+    lines = []
+    for item in blocking:
+        file_path = item.get("file") or ""
+        line_no = item.get("line", 0)
+        rule = item.get("rule") or "test_integrity"
+        message = item.get("message") or ""
+        if file_path:
+            lines.append(f"{file_path}:{line_no}: [{rule}] {message}")
+        else:
+            lines.append(f"[{rule}] {message}")
+    if not lines:
+        lines.append(str(diff_report.get("error") or "unknown test integrity failure"))
+    return "test integrity check failed:\n" + "\n".join(lines)
+
+
 def run_check(kind, command, cwd):
     if not command:
         raise VerificationError("run requires a command after --")
     before = snapshot(cwd)
+    if kind == "test" and test_integrity is not None:
+        cmd_check = test_integrity.validate_test_command(command, before["root"])
+        if not cmd_check.get("ok"):
+            raise VerificationError(cmd_check.get("reason") or "test command rejected")
     started = time.monotonic()
     started_at = utc_now()
     try:
@@ -127,10 +157,11 @@ def run_check(kind, command, cwd):
             command, cwd=before["root"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, errors="replace", check=False)
         exit_code = result.returncode
-        output = result.stdout or ""
+        raw_output = result.stdout or ""
     except OSError as exc:
         exit_code = 127
-        output = f"{type(exc).__name__}: {exc}\n"
+        raw_output = f"{type(exc).__name__}: {exc}\n"
+    output = raw_output
     # Preserve the real output for the operator, while retaining only a bounded tail on disk.
     sys.stdout.write(output)
     sys.stdout.flush()
@@ -160,6 +191,8 @@ def run_check(kind, command, cwd):
         "output_tail": output[-4000:],
         **after,
     }
+    if kind == "test" and test_integrity is not None:
+        record["test_summary"] = test_integrity.parse_test_output(command, raw_output, before["root"])
     write_record(record)
     print(f"EVIDENCE: {record['id']} (exit {exit_code}; tree {after['tree_hash'][:12]})")
     return record
@@ -239,9 +272,10 @@ def github_ci(root, head):
     }
 
 
-def validate_checks(ids, current, required_head=None):
+def validate_checks(ids, current, required_head=None, require_full_suite=False):
     if not ids:
         raise VerificationError("no EVIDENCE ids were supplied")
+    has_tests = None
     records = []
     for record_id in ids:
         record = load_record(record_id)
@@ -257,20 +291,58 @@ def validate_checks(ids, current, required_head=None):
             raise VerificationError(f"{record_id} is stale: files changed after that check")
         if required_head and record.get("head") != required_head:
             raise VerificationError(f"{record_id} ran on {record.get('head')}, not final HEAD {required_head}")
+        if record.get("kind") == "test" and test_integrity is not None:
+            if has_tests is None:
+                has_tests = test_integrity.has_test_files(current["root"])
+            if has_tests:
+                summary = record.get("test_summary")
+                if not isinstance(summary, dict):
+                    raise VerificationError(
+                        f"{record_id} is missing test_summary for a repository with test files"
+                    )
+                if summary.get("empty_run"):
+                    reason = summary.get("reason") or "no tests ran"
+                    raise VerificationError(f"{record_id} failed test integrity check: {reason}")
+                skipped = int(summary.get("skipped") or 0)
+                xfailed = int(summary.get("xfailed") or 0)
+                if skipped > 0 or xfailed > 0:
+                    raise VerificationError(
+                        f"{record_id} had {skipped} skipped and {xfailed} xfailed test(s)"
+                    )
+                if require_full_suite and summary.get("scoped"):
+                    raise VerificationError(
+                        f"{record_id} is a scoped/subset test run; full-suite test run is required"
+                    )
         records.append(record)
     return records
 
 
-def finalize(ids, cwd, require_ci):
+def finalize(ids, cwd, require_ci, base_sha=None):
     current = snapshot(cwd)
     if require_ci:
         if not current["clean"]:
             raise VerificationError("CI acceptance requires a clean worktree; commit or remove all changes")
-        checks = validate_checks(ids, current, required_head=current["head"])
+        checks = validate_checks(ids, current, required_head=current["head"], require_full_suite=True)
         ci = github_ci(current["root"], current["head"])
     else:
-        checks = validate_checks(ids, current)
+        checks = validate_checks(ids, current, require_full_suite=True)
         ci = None
+    if test_integrity is not None:
+        diff_report = test_integrity.check_diff(current["root"], base_sha=base_sha)
+        if not diff_report.get("ok"):
+            raise VerificationError(format_integrity_error(diff_report))
+        active_ovs = diff_report.get("active_overrides") or []
+        overridden = diff_report.get("overridden_findings") or []
+        ti_payload = {
+            "base_sha": diff_report.get("base_sha"),
+            "ok": bool(diff_report.get("ok")),
+            "active_overrides": [ov.get("id") for ov in active_ovs if ov.get("id")],
+            "overridden_count": len(overridden),
+        }
+    else:
+        active_ovs = []
+        overridden = []
+        ti_payload = None
     record = {
         "version": 1,
         "record_type": "final",
@@ -279,6 +351,7 @@ def finalize(ids, cwd, require_ci):
         "evidence": [r["id"] for r in checks],
         "ci_required": require_ci,
         "ci": ci,
+        **({"test_integrity": ti_payload} if ti_payload is not None else {}),
         **current,
     }
     write_record(record)
@@ -286,6 +359,11 @@ def finalize(ids, cwd, require_ci):
     print(f"Commit: {current['head']}")
     print(f"Tree: {current['tree_hash']}")
     print("CI: " + (f"{len(ci['check_runs'])} check run(s) on {ci['sha']}" if ci else "not required"))
+    if active_ovs or overridden:
+        print(
+            f"Test integrity: ok ({len(active_ovs)} active override(s), "
+            f"{len(overridden)} overridden finding(s))"
+        )
     return record
 
 
@@ -300,13 +378,20 @@ def validate_final_message(message, cwd, require_ci=False):
     if record.get("root") != current["root"] or record.get("tree_hash") != current["tree_hash"]:
         raise VerificationError("finalization is stale or belongs to another worktree")
     validate_checks(record.get("evidence", []), current,
-                    required_head=current["head"] if require_ci else None)
+                    required_head=current["head"] if require_ci else None,
+                    require_full_suite=True)
     if require_ci:
         ci = record.get("ci") or {}
         if not record.get("ci_required") or not ci:
             raise VerificationError("TEAM_REQUIRE_CI=1 requires finalization with --require-ci")
         if not current["clean"] or record.get("head") != current["head"] or ci.get("sha") != current["head"]:
             raise VerificationError("CI evidence is not bound to clean, current HEAD")
+    if test_integrity is not None:
+        ti_summary = record.get("test_integrity")
+        base_sha = ti_summary.get("base_sha") if isinstance(ti_summary, dict) else None
+        diff_report = test_integrity.check_diff(current["root"], base_sha=base_sha)
+        if not diff_report.get("ok"):
+            raise VerificationError(format_integrity_error(diff_report))
     return record
 
 
@@ -321,6 +406,7 @@ def parser():
     final.add_argument("--evidence", action="append", required=True, metavar="ID")
     final.add_argument("--cwd", default=os.getcwd())
     final.add_argument("--require-ci", action="store_true")
+    final.add_argument("--base", default=None, help="base commit SHA/ref for test-integrity diff")
     show = sub.add_parser("show", help="print one record without changing it")
     show.add_argument("id")
     return p
@@ -334,7 +420,7 @@ def main(argv=None):
             record = run_check(args.kind, command, args.cwd)
             return record["exit_code"]
         if args.action == "finalize":
-            finalize(args.evidence, args.cwd, args.require_ci)
+            finalize(args.evidence, args.cwd, args.require_ci, base_sha=args.base)
             return 0
         print(json.dumps(load_record(args.id), indent=2, sort_keys=True))
         return 0

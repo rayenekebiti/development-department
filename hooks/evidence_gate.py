@@ -13,6 +13,10 @@ import sys
 
 # Settings run hooks with `python3 -I`, which leaves this directory off sys.path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import test_integrity  # noqa: E402
+except ModuleNotFoundError:
+    test_integrity = None
 import verification  # noqa: E402
 
 BLOCKER = re.compile(r"^\s*VERIFICATION BLOCKED:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
@@ -24,6 +28,31 @@ REQUIRED_KIND = {
     "frontend-ux": {"test", "build", "check"},
     "boilerplate-renamer": {"test", "build", "check"},
 }
+
+
+def _check_worktree_diff(event, target_dir):
+    if test_integrity is None:
+        return
+    base_sha = event.get("base_sha") or test_integrity.resolve_subagent_base(
+        event.get("agent_id", ""), target_dir
+    )
+    diff_report = test_integrity.check_diff(target_dir, base_sha=base_sha)
+    if not diff_report.get("ok"):
+        raise verification.VerificationError(verification.format_integrity_error(diff_report))
+
+
+def _check_blocker_diff(event, msg_text):
+    worktrees = WORKTREE.findall(msg_text)
+    if len(worktrees) == 1 and os.path.isabs(worktrees[0]):
+        target = worktrees[0]
+        if not os.path.isdir(target):
+            raise verification.VerificationError(f"Reported WORKTREE {target!r} does not exist.")
+        _check_worktree_diff(event, target)
+        return
+    cwd = event.get("cwd")
+    if isinstance(cwd, str) and cwd and os.path.isdir(cwd):
+        if verification.git(cwd, "rev-parse", "--show-toplevel", check=False).returncode == 0:
+            _check_worktree_diff(event, cwd)
 
 
 def validate_event(event):
@@ -47,6 +76,7 @@ def validate_event(event):
     if required and not any(r.get("kind") in required for r in records):
         raise verification.VerificationError(
             f"This role requires a recorded { '/'.join(sorted(required)) } check on the final files.")
+    _check_worktree_diff(event, worktrees[0])
     return records
 
 
@@ -56,16 +86,22 @@ def main():
     except Exception:
         return 0
     msg = event.get("last_assistant_message") or ""
+    msg_text = json.dumps(msg) if isinstance(msg, (list, dict)) else str(msg)
     try:
         validate_event(event)
         return 0
     except verification.VerificationError as exc:
         # A structured, reason-bearing blocker may return to the lead. It is not acceptance:
         # finalization still needs actual passing checks on the integrated result.
-        blocker = BLOCKER.search(str(msg)) if not verification.EVIDENCE.search(str(msg)) else None
+        blocker = BLOCKER.search(msg_text) if not verification.EVIDENCE.search(msg_text) else None
         if blocker and len(blocker.group(1).strip()) >= 10:
-            return 0
-        reason = str(exc)
+            try:
+                _check_blocker_diff(event, msg_text)
+                return 0
+            except verification.VerificationError as diff_exc:
+                reason = str(diff_exc)
+        else:
+            reason = str(exc)
     print(json.dumps({
         "decision": "block",
         "reason": reason + " If execution is genuinely impossible, end with "
