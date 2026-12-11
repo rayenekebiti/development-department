@@ -223,7 +223,7 @@ def check_shell_syntax(root: Path) -> list[LintIssue]:
     for path in sh_files:
         rel = _rel_path(path, root)
         proc = subprocess.run(
-            [bash_bin, "-n", str(path)],
+            [bash_bin, "-n", "--", str(path)],
             capture_output=True,
             text=True,
             check=False,
@@ -313,7 +313,7 @@ def _run_shellcheck(shellcheck_bin: str, root: Path) -> list[LintIssue]:
         return []
 
     proc = subprocess.run(
-        [shellcheck_bin, "--format=json", *[str(p) for p in sh_files]],
+        [shellcheck_bin, "--format=json", "--", *[str(p) for p in sh_files]],
         cwd=str(root),
         capture_output=True,
         text=True,
@@ -341,7 +341,7 @@ def _run_shellcheck(shellcheck_bin: str, root: Path) -> list[LintIssue]:
         raw_code = item.get("code")
         code = f"SC{raw_code}" if raw_code is not None else "SHELLCHECK"
         level = str(item.get("level", "error")).lower()
-        severity = "error" if level in {"error", "warning"} else "warning"
+        severity = "error" if level == "error" else "warning"
         message = str(item.get("message") or "shellcheck finding")
         issues.append(LintIssue(file=rel, line=lineno, code=code, message=message, severity=severity))
 

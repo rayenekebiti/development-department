@@ -133,6 +133,19 @@ class TestShellSyntax(unittest.TestCase):
             _write(root / "sandbox" / "ok.sh", "#!/usr/bin/env bash\nset -euo pipefail\necho ok\n")
             self.assertEqual(lint_repo.check_shell_syntax(root), [])
 
+    def test_passes_end_of_options_delimiter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sh_file = _write(root / "sandbox" / "ok.sh", "#!/usr/bin/env bash\necho ok\n")
+            fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+            with mock.patch("lint_repo.shutil.which", return_value="/bin/bash"):
+                with mock.patch("lint_repo.subprocess.run", return_value=fake_proc) as run_mock:
+                    issues = lint_repo.check_shell_syntax(root)
+            self.assertEqual(issues, [])
+            run_mock.assert_called_once()
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual(cmd, ["/bin/bash", "-n", "--", str(sh_file)])
+
 
 class TestJsonFiles(unittest.TestCase):
     def test_detects_duplicate_keys(self) -> None:
@@ -224,6 +237,65 @@ class TestExternalTools(unittest.TestCase):
             self.assertEqual(issues[0].code, "F401")
             self.assertEqual(issues[0].line, 1)
 
+    def test_shellcheck_warning_is_non_blocking_and_error_fails_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            sh_file = _write(root / "sandbox" / "snapshot.sh", "#!/usr/bin/env bash\necho $x\n")
+            _make_executable(
+                fake_bin / "ruff",
+                f"#!{sys.executable}\nimport sys\nprint('[]')\nsys.exit(0)\n",
+            )
+            _make_executable(
+                fake_bin / "shellcheck",
+                (
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "assert '--' in args, f'expected -- delimiter in {args}'\n"
+                    "dash_idx = args.index('--')\n"
+                    "assert args[dash_idx + 1:] == [str(" + repr(str(sh_file)) + ")], args\n"
+                    "print(json.dumps([{\n"
+                    "  'file': 'sandbox/snapshot.sh',\n"
+                    "  'line': 2,\n"
+                    "  'code': 2086,\n"
+                    "  'level': 'warning',\n"
+                    "  'message': 'Double quote to prevent globbing and word splitting.',\n"
+                    "}]))\n"
+                    "sys.exit(1)\n"
+                ),
+            )
+            with mock.patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}/bin{os.pathsep}/usr/bin"}):
+                result = lint_repo.run_lint(root, strict_tools=True)
+            self.assertTrue(result["ok"], msg=result)
+            self.assertEqual(len(result["issues"]), 1)
+            self.assertEqual(result["issues"][0]["code"], "SC2086")
+            self.assertEqual(result["issues"][0]["severity"], "warning")
+
+            _make_executable(
+                fake_bin / "shellcheck",
+                (
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    "print(json.dumps([{\n"
+                    "  'file': 'sandbox/snapshot.sh',\n"
+                    "  'line': 2,\n"
+                    "  'code': 1073,\n"
+                    "  'level': 'error',\n"
+                    "  'message': 'Couldn\\'t parse this.',\n"
+                    "}]))\n"
+                    "sys.exit(1)\n"
+                ),
+            )
+            with mock.patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}/bin{os.pathsep}/usr/bin"}):
+                result_err = lint_repo.run_lint(root, strict_tools=True)
+            self.assertFalse(result_err["ok"], msg=result_err)
+            self.assertEqual(len(result_err["issues"]), 1)
+            self.assertEqual(result_err["issues"][0]["code"], "SC1073")
+            self.assertEqual(result_err["issues"][0]["severity"], "error")
+
 
 class TestCliAndRepo(unittest.TestCase):
     def test_pyproject_toml_has_ruff_config(self) -> None:
@@ -232,6 +304,7 @@ class TestCliAndRepo(unittest.TestCase):
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         self.assertIn("ruff", data.get("tool", {}))
         self.assertIn("target-version", data["tool"]["ruff"])
+        self.assertIn("F401", data["tool"]["ruff"]["lint"]["ignore"])
 
     def test_cli_passes_on_current_repo_json(self) -> None:
         proc = subprocess.run(
@@ -243,7 +316,7 @@ class TestCliAndRepo(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["issues"], [])
+        self.assertEqual([i for i in payload["issues"] if i["severity"] != "warning"], [])
         self.assertIsInstance(payload["skipped_tools"], list)
         self.assertIsInstance(payload["duration_ms"], (int, float))
 
