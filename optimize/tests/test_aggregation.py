@@ -4,7 +4,7 @@ import unittest
 
 from optimize.aggregation import LABELS, aggregate_arm, check_run_budget
 from optimize.schemas import SchemaError
-from optimize.tests.test_schemas import MISSING, synthetic_run, synthetic_usage
+from optimize.tests.test_schemas import synthetic_run, synthetic_usage
 
 
 class AggregationTests(unittest.TestCase):

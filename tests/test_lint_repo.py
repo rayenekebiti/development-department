@@ -304,7 +304,8 @@ class TestCliAndRepo(unittest.TestCase):
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         self.assertIn("ruff", data.get("tool", {}))
         self.assertIn("target-version", data["tool"]["ruff"])
-        self.assertIn("F401", data["tool"]["ruff"]["lint"]["ignore"])
+        self.assertEqual(data["tool"]["ruff"]["lint"]["ignore"], ["E402", "E501"])
+        self.assertNotIn("per-file-ignores", data["tool"]["ruff"]["lint"])
 
     def test_cli_passes_on_current_repo_json(self) -> None:
         proc = subprocess.run(

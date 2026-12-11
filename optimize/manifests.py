@@ -10,7 +10,6 @@ from optimize.schemas import (
     BUDGET_DIMENSIONS,
     CAMPAIGN_BUDGET_DIMENSIONS,
     PRICE_FIELDS,
-    RUN_SCHEMA,
     SPLITS,
     TOKEN_SCHEMA,
     SchemaError,
@@ -22,7 +21,6 @@ from optimize.schemas import (
     _safe_string,
     canonical_json,
     decimal_string,
-    load_json_object,
     validate_run_record,
 )
 
@@ -493,7 +491,6 @@ def validate_splits(records):
     if not isinstance(records, list) or not records:
         raise SchemaError("SPLIT_RECORDS_REQUIRED")
     runs = [validate_run_record(record) for record in records]
-    seen_run = None
     split_runs = {split: set() for split in SPLITS}
     split_tasks = {split: set() for split in SPLITS}
     all_runs = set()

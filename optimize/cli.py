@@ -7,7 +7,6 @@ import sys
 
 from optimize.candidates import build_candidate
 from optimize.experiments import _compare_and_write_staged, stage_manifest
-from optimize.manifests import consume_holdout, freeze_manifest
 from optimize.schemas import (
     CAMPAIGN_BUDGET_DIMENSIONS,
     SchemaError,

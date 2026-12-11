@@ -110,7 +110,7 @@ class Gate(unittest.TestCase):
                 self.assertTrue(g.gate(self.scout.replace(rule, ""), self.scout))
 
     def test_removing_all_never_lines_is_rejected(self):
-        kept = "\n".join(l for l in self.scout.splitlines() if "never" not in l.lower())
+        kept = "\n".join(line for line in self.scout.splitlines() if "never" not in line.lower())
         self.assertTrue(g.gate(kept, self.scout))
 
     def test_weakening_a_never_rule_is_rejected(self):
