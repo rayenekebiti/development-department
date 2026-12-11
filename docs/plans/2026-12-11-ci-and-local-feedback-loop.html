@@ -1,0 +1,1829 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Plan: Automated CI, Repo Contract Tests &amp; Fast Local Feedback Loop</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --surface-code: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-secondary: #334155;
+      --text-muted: #475569;
+      --accent: #1d4ed8;
+      --accent-hover: #1e40af;
+      --accent-soft: #eff6ff;
+      --accent-border: #bfdbfe;
+      --green: #15803d;
+      --green-soft: #f0fdf4;
+      --green-border: #bbf7d0;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --amber-border: #fde68a;
+      --purple: #6d28d9;
+      --purple-soft: #f5f3ff;
+      --purple-border: #ddd6fe;
+      --red: #b91c1c;
+      --red-soft: #fef2f2;
+      --red-border: #fecaca;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.06);
+      --radius: 10px;
+      --radius-sm: 6px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --nav-height: 60px;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-muted: #1e293b;
+      --surface-code: #1e293b;
+      --border: #263244;
+      --border-strong: #3b4b63;
+      --text: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+      --accent: #60a5fa;
+      --accent-hover: #93c5fd;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --accent-border: rgba(96, 165, 250, 0.35);
+      --green: #4ade80;
+      --green-soft: rgba(34, 197, 94, 0.12);
+      --green-border: rgba(74, 222, 128, 0.3);
+      --amber: #fbbf24;
+      --amber-soft: rgba(245, 158, 11, 0.12);
+      --amber-border: rgba(251, 191, 36, 0.3);
+      --purple: #c084fc;
+      --purple-soft: rgba(168, 85, 247, 0.14);
+      --purple-border: rgba(192, 132, 252, 0.35);
+      --red: #f87171;
+      --red-soft: rgba(239, 68, 68, 0.12);
+      --red-border: rgba(248, 113, 113, 0.3);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+      --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.4);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      scroll-padding-top: calc(var(--nav-height) + 20px);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 15.5px;
+      line-height: 1.65;
+      color: var(--text);
+      background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 8px;
+      z-index: 200;
+      padding: 8px 14px;
+      background: var(--accent);
+      color: #fff;
+      border-radius: var(--radius-sm);
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .skip-link:focus {
+      left: 12px;
+    }
+
+    /* Sticky Top Navigation */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: color-mix(in srgb, var(--surface) 92%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--text);
+      text-decoration: none;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--accent);
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .nav-links a {
+      color: var(--text-muted);
+      text-decoration: none;
+      font-size: 13.5px;
+      font-weight: 500;
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .nav-links a:hover,
+    .nav-links a.active {
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 34px;
+      padding: 6px 12px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .btn:hover {
+      background: var(--surface-muted);
+      color: var(--text);
+    }
+
+    .btn:focus-visible,
+    a:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Layout Container */
+    .container {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 32px 20px 80px;
+    }
+
+    /* Hero */
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px 32px;
+      box-shadow: var(--shadow-sm);
+      margin-bottom: 28px;
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      padding: 3px 10px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(1.6rem, 3.2vw, 2.15rem);
+      line-height: 1.22;
+      letter-spacing: -0.025em;
+      color: var(--text);
+    }
+
+    .meta-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 20px;
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      font-size: 13.5px;
+      color: var(--text-muted);
+    }
+
+    .meta-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .meta-label {
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    /* Sections */
+    section {
+      margin-bottom: 36px;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+      padding-bottom: 8px;
+      border-bottom: 2px solid var(--border);
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 1.35rem;
+      letter-spacing: -0.015em;
+      color: var(--text);
+    }
+
+    h3 {
+      margin: 0 0 10px;
+      font-size: 1.02rem;
+      color: var(--text);
+    }
+
+    p {
+      margin: 0 0 12px;
+      color: var(--text-secondary);
+    }
+
+    p:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Code */
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.87em;
+      background: var(--surface-code);
+      color: var(--text);
+      padding: 0.14em 0.42em;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      word-break: break-word;
+    }
+
+    /* Cards & Grids */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .card + .card {
+      margin-top: 16px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    @media (max-width: 780px) {
+      .grid-2 {
+        grid-template-columns: 1fr;
+      }
+      .hero {
+        padding: 20px;
+      }
+    }
+
+    .callout {
+      border-left: 4px solid var(--accent);
+      background: var(--accent-soft);
+      border-top: 1px solid var(--accent-border);
+      border-right: 1px solid var(--accent-border);
+      border-bottom: 1px solid var(--accent-border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+
+    .callout.amber {
+      border-left-color: var(--amber);
+      background: var(--amber-soft);
+      border-color: var(--amber-border);
+      border-left-width: 4px;
+    }
+
+    .callout-title {
+      font-weight: 700;
+      font-size: 0.95rem;
+      color: var(--text);
+      margin-bottom: 6px;
+    }
+
+    /* Baseline Stats */
+    .stat-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin: 12px 0 14px;
+    }
+
+    @media (max-width: 680px) {
+      .stat-row {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .stat-box {
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+    }
+
+    .stat-num {
+      font-size: 1.2rem;
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.2;
+    }
+
+    .stat-meta {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    /* Lists */
+    ul.clean-list {
+      margin: 0;
+      padding-left: 20px;
+      color: var(--text-secondary);
+    }
+
+    ul.clean-list li {
+      margin-bottom: 8px;
+    }
+
+    ul.clean-list li:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .badge-blue {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+
+    .badge-green {
+      color: var(--green);
+      background: var(--green-soft);
+      border-color: var(--green-border);
+    }
+
+    .badge-amber {
+      color: var(--amber);
+      background: var(--amber-soft);
+      border-color: var(--amber-border);
+    }
+
+    .badge-purple {
+      color: var(--purple);
+      background: var(--purple-soft);
+      border-color: var(--purple-border);
+    }
+
+    .badge-red {
+      color: var(--red);
+      background: var(--red-soft);
+      border-color: var(--red-border);
+    }
+
+    .badge-neutral {
+      color: var(--text-secondary);
+      background: var(--surface-muted);
+      border-color: var(--border-strong);
+    }
+
+    /* SVG Diagram Wrapper */
+    .diagram-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: var(--shadow-sm);
+      overflow-x: auto;
+    }
+
+    .diagram-svg {
+      display: block;
+      width: 100%;
+      min-width: 680px;
+      height: auto;
+    }
+
+    .diagram-caption {
+      margin-top: 10px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      text-align: center;
+    }
+
+    /* Acceptance Criteria Checklist */
+    .progress-bar-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .progress-track {
+      width: 160px;
+      height: 8px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--green);
+      transition: width 0.2s ease;
+    }
+
+    .progress-text {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+
+    .criteria-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .criteria-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .criteria-item.checked {
+      background: var(--green-soft);
+      border-color: var(--green-border);
+    }
+
+    .criteria-item input[type="checkbox"] {
+      margin-top: 3px;
+      width: 18px;
+      height: 18px;
+      flex-shrink: 0;
+      accent-color: var(--green);
+      cursor: pointer;
+    }
+
+    .criteria-label {
+      cursor: pointer;
+      color: var(--text-secondary);
+      font-size: 14.5px;
+      flex: 1;
+    }
+
+    .criteria-num {
+      font-weight: 700;
+      color: var(--text);
+      margin-right: 4px;
+    }
+
+    .criteria-title {
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    /* Step Filters */
+    .filter-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      margin-bottom: 16px;
+    }
+
+    .filter-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .filter-label {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      margin-right: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .chip-btn {
+      min-height: 30px;
+      padding: 4px 10px;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .chip-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .chip-btn[aria-pressed="true"] {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    [data-theme="dark"] .chip-btn[aria-pressed="true"] {
+      color: #0b1120;
+    }
+
+    .filter-count {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    /* Step Cards */
+    .steps-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .step-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .step-card[hidden] {
+      display: none;
+    }
+
+    .step-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .step-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    [data-theme="dark"] .step-num {
+      color: #0b1120;
+    }
+
+    .step-title {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .step-badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .step-meta-rows {
+      display: grid;
+      gap: 8px;
+      font-size: 14px;
+    }
+
+    .step-row {
+      display: grid;
+      grid-template-columns: 112px minmax(0, 1fr);
+      gap: 10px;
+      align-items: baseline;
+    }
+
+    @media (max-width: 600px) {
+      .step-row {
+        grid-template-columns: 1fr;
+        gap: 4px;
+      }
+    }
+
+    .step-key {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+
+    .step-val {
+      color: var(--text-secondary);
+      min-width: 0;
+    }
+
+    .cmd-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface-code);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--text);
+      overflow-x: auto;
+    }
+
+    .cmd-box code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      font-size: inherit;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .copy-btn {
+      flex-shrink: 0;
+      min-height: 26px;
+      padding: 3px 8px;
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover {
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    /* Open Decisions */
+    .decisions-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    @media (max-width: 780px) {
+      .decisions-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .decision-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 3px solid var(--amber);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .decision-card.locked {
+      border-top-color: var(--green);
+    }
+
+    .decision-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+
+    .decision-num {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--amber);
+    }
+
+    .decision-card.locked .decision-num {
+      color: var(--green);
+    }
+
+    .decision-title {
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--text);
+      margin: 0 0 8px;
+    }
+
+    footer {
+      margin-top: 48px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    /* Print Styles */
+    @media print {
+      :root, [data-theme="dark"] {
+        --bg: #ffffff;
+        --surface: #ffffff;
+        --surface-muted: #f8fafc;
+        --surface-code: #f1f5f9;
+        --border: #cbd5e1;
+        --border-strong: #94a3b8;
+        --text: #0f172a;
+        --text-secondary: #1e293b;
+        --text-muted: #475569;
+        --accent: #1d4ed8;
+        --accent-soft: #eff6ff;
+        --accent-border: #bfdbfe;
+      }
+
+      .topbar,
+      .filter-bar,
+      .copy-btn,
+      #reset-criteria {
+        display: none !important;
+      }
+
+      body {
+        font-size: 11pt;
+        background: #ffffff;
+      }
+
+      .container {
+        max-width: 100%;
+        padding: 0;
+      }
+
+      .card, .hero, .step-card, .decision-card, .criteria-item, .diagram-card {
+        box-shadow: none !important;
+        break-inside: avoid;
+      }
+
+      .step-card[hidden] {
+        display: block !important;
+      }
+
+      .diagram-svg {
+        min-width: 0;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>CI &amp; Local Feedback Loop Plan</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Plan sections">
+        <a href="#overview">Overview</a>
+        <a href="#architecture">Architecture Flow</a>
+        <a href="#acceptance">Acceptance Criteria</a>
+        <a href="#steps">Implementation Steps</a>
+        <a href="#decisions">Open Decisions</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button type="button" class="btn" id="theme-toggle" aria-label="Toggle color theme">
+          <span id="theme-icon" aria-hidden="true">☾</span>
+          <span id="theme-label">Dark</span>
+        </button>
+        <button type="button" class="btn" id="print-btn" aria-label="Print plan document">Print</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="container">
+    <header id="top" class="hero">
+      <div class="hero-eyebrow">Engineering Implementation Plan &middot; Dual-Runtime (Gemini + Claude)</div>
+      <h1>Automated CI, Repo Contract Tests &amp; Fast Local Feedback Loop</h1>
+      <p>
+        Provide a zero-dependency, tiered local verification loop (<code>tools/dev_check.py</code>) and parallel GitHub Actions CI pipeline (<code>.github/workflows/verify.yml</code>) for <strong>both Gemini (Antigravity) and Claude</strong> as first-class dual runtimes—covering linters, dual-runtime repository contracts, reusable mock services, unit tests, end-to-end integration tests, latency-budget performance tests, and static/dynamic security tests.
+      </p>
+      <div class="meta-grid">
+        <div class="meta-item"><span class="meta-label">Repo:</span> <code>/home/rayene/development-department</code></div>
+        <div class="meta-item"><span class="meta-label">Runtimes:</span> <span>Gemini (Antigravity) + Claude</span></div>
+        <div class="meta-item"><span class="meta-label">Date:</span> <span>2026-12-11</span></div>
+        <div class="meta-item"><span class="meta-label">Baseline:</span> <span>376 <code>unittest</code> tests (~12s)</span></div>
+        <div class="meta-item"><span class="meta-label">Fast Loop Target:</span> <span>&lt; 3.0s local (zero deps)</span></div>
+      </div>
+    </header>
+
+    <!-- OVERVIEW -->
+    <section id="overview" aria-labelledby="heading-overview">
+      <div class="section-header">
+        <h2 id="heading-overview">1. Overview &amp; Ground Truth</h2>
+        <span class="badge badge-blue">Dual-Runtime &middot; Zero-Dep Core</span>
+      </div>
+
+      <div class="callout" style="margin-bottom: 16px;">
+        <div class="callout-title">Design Choice (Gemini/Antigravity + Claude First-Class)</div>
+        <p>
+          <code>development-department</code> is <strong>not Claude-only</strong>—every verification layer treats <strong>Gemini (Antigravity) and Claude</strong> as first-class dual runtimes. Use a stdlib-only core (<code>tools/lint_repo.py</code>, <code>tools/dev_check.py</code>, <code>tests/mocks/*</code>, <code>unittest</code>) locally with auto-detected external linters (<code>ruff</code>, <code>shellcheck</code>), and strictly enforce <code>ruff</code> (configured via <code>pyproject.toml</code>), <code>shellcheck</code>, <code>bandit</code>, and <code>DD_PERF_MULTIPLIER=2.0</code> in GitHub Actions CI. This guarantees a <code>&lt; 3s</code> local feedback loop with zero setup while giving CI full static and security analysis.
+        </p>
+      </div>
+
+      <div class="card" style="margin-bottom: 16px;">
+        <h3>Current Test Baseline (Observed in Repo)</h3>
+        <p>376 stdlib <code>unittest</code> tests passing in ~12s total across four existing suites:</p>
+        <div class="stat-row">
+          <div class="stat-box">
+            <div class="stat-num">97 tests</div>
+            <div class="stat-meta"><code>tests/</code> &middot; 8.8s</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-num">20 tests</div>
+            <div class="stat-meta"><code>improve/</code> &middot; 0.01s</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-num">174 tests</div>
+            <div class="stat-meta"><code>optimize/tests/</code> &middot; 1.7s</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-num">85 tests</div>
+            <div class="stat-meta"><code>observer/discovery/tests/</code> &middot; 1.1s</div>
+          </div>
+        </div>
+        <ul class="clean-list">
+          <li>
+            <strong>Installed local tools:</strong> <code>python3</code> (3.14.4), <code>bash</code>, <code>jq</code>, <code>node</code>, <code>npm</code>, <code>uv</code>.
+            External linters/runners (<code>ruff</code>, <code>flake8</code>, <code>shellcheck</code>, <code>pytest</code>, <code>mypy</code>, <code>bandit</code>, <code>semgrep</code>) are <strong>NOT</strong> installed locally.
+          </li>
+          <li>
+            <strong>Current CI gaps in <code>.github/workflows/verify.yml</code>:</strong> single sequential job; misses <code>install-agy.sh</code> in <code>bash -n</code> and misses <code>agy-plugin/hooks/</code> in <code>compileall</code>; no linter, no JSON duplicate-key/schema check, no performance budget tests, no security tests, no end-to-end installer/hook integration tests, and no fast local runner script.
+          </li>
+          <li>
+            <strong>Current <code>tests/test_repository_contract.py</code> gaps:</strong> currently only checks Claude paths (<code>agents/*.md</code>, <code>settings/settings-snippet.json</code>, <code>sandbox/</code>, and <code>agents/team-lead.md</code>). Misses dual-runtime parity with Gemini/Antigravity (<code>agy-plugin/agents/*.md</code>, <code>agy-plugin/hooks/</code>, <code>agy-plugin/{plugin,hooks,mcp_config}.json</code>, <code>agy-plugin/rules/AGENTS.md</code>), hook path existence across both runtimes, installer source references (<code>install.sh</code> and <code>install-agy.sh</code>), and <code>sandbox/Dockerfile</code> <code>COPY</code> targets.
+          </li>
+          <li>
+            <strong>Working tree note:</strong> <code>feat/task-state-checkpoints</code> has uncommitted edits for Langfuse/Repomix. Implementation should start on a clean feature branch once approved.
+          </li>
+        </ul>
+      </div>
+
+      <div class="callout amber">
+        <div class="callout-title">Out of Scope</div>
+        <ul class="clean-list">
+          <li>Modifying or reverting the uncommitted Langfuse/Repomix edits currently in the working tree.</li>
+          <li>Adding mandatory runtime Python dependencies to hooks or tools (all local runners, linters, mocks, and tests stay Python 3 stdlib-only).</li>
+          <li>Real Docker builds, live Anthropic / Gemini (Google AI) / Langfuse / GitHub API calls, or real model executions in CI.</li>
+          <li>Accessing or modifying any protected external test directories.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ARCHITECTURE FLOW -->
+    <section id="architecture" aria-labelledby="heading-architecture">
+      <div class="section-header">
+        <h2 id="heading-architecture">2. Architecture Flow</h2>
+        <span class="badge badge-neutral">Local Loop + Parallel CI</span>
+      </div>
+
+      <div class="diagram-card">
+        <svg class="diagram-svg" viewBox="0 0 980 560" role="img" aria-labelledby="svg-title svg-desc" xmlns="http://www.w3.org/2000/svg">
+          <title id="svg-title">Local Verification Loop and GitHub Actions CI Architecture</title>
+          <desc id="svg-desc">Flowchart showing local fast loop under 3 seconds, full loop under 20 seconds backed by shared mock services, and GitHub Actions parallel CI jobs converging into ci-gate.</desc>
+
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--border-strong)" />
+            </marker>
+            <marker id="arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+            </marker>
+            <marker id="arrow-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--purple)" />
+            </marker>
+            <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--green)" />
+            </marker>
+          </defs>
+
+          <!-- Lane 1 Background: Local Feedback Loop -->
+          <rect x="12" y="12" width="956" height="316" rx="12" fill="var(--surface-muted)" stroke="var(--border)" stroke-width="1.5" />
+          <text x="28" y="36" font-family="var(--font-sans)" font-size="12" font-weight="700" fill="var(--text-muted)" letter-spacing="0.06em">LOCAL FEEDBACK LOOP (STDLIB-ONLY, ZERO NETWORK)</text>
+
+          <!-- Node: Agent edits code -->
+          <rect x="28" y="114" width="146" height="62" rx="10" fill="var(--surface)" stroke="var(--accent)" stroke-width="2" />
+          <text x="101" y="142" text-anchor="middle" font-family="var(--font-sans)" font-size="13.5" font-weight="700" fill="var(--text)">Agent edits code</text>
+          <text x="101" y="160" text-anchor="middle" font-family="var(--font-sans)" font-size="11" fill="var(--text-muted)">Local workspace</text>
+
+          <!-- Arrows from Agent to Fast and Full -->
+          <path d="M 174 134 C 206 134, 206 86, 238 86" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow-accent)" />
+          <path d="M 174 156 C 206 156, 206 196, 238 196" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow-accent)" />
+
+          <!-- Fast Loop Box -->
+          <rect x="242" y="52" width="230" height="68" rx="10" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.8" />
+          <text x="357" y="76" text-anchor="middle" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--green)">Fast Loop (&lt; 3s)</text>
+          <text x="357" y="96" text-anchor="middle" font-family="var(--font-mono)" font-size="11.5" fill="var(--text)">tools/dev_check.py --fast</text>
+
+          <!-- Fast Loop Details -->
+          <path d="M 472 86 L 510 86" fill="none" stroke="var(--green)" stroke-width="1.8" marker-end="url(#arrow-green)" />
+          <rect x="514" y="48" width="436" height="76" rx="10" fill="var(--surface)" stroke="var(--green-border)" stroke-width="1.5" />
+          <text x="530" y="70" font-family="var(--font-mono)" font-size="11.5" font-weight="600" fill="var(--text)">1. tools/lint_repo.py (AST + bash -n + JSON)</text>
+          <text x="530" y="90" font-family="var(--font-mono)" font-size="11.5" font-weight="600" fill="var(--text)">2. tests/test_repository_contract.py</text>
+          <text x="530" y="110" font-family="var(--font-mono)" font-size="11.5" font-weight="600" fill="var(--text)">3. Fast unit tests (improve + tools + mocks)</text>
+
+          <!-- Full Loop Box -->
+          <rect x="242" y="160" width="230" height="72" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.8" />
+          <text x="357" y="186" text-anchor="middle" font-family="var(--font-sans)" font-size="12.5" font-weight="700" fill="var(--accent)">Full Loop (&lt; 20s)</text>
+          <text x="357" y="206" text-anchor="middle" font-family="var(--font-mono)" font-size="11.5" fill="var(--text)">tools/dev_check.py --full</text>
+
+          <!-- Full Loop Details -->
+          <path d="M 472 196 L 510 196" fill="none" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arrow-accent)" />
+          <rect x="514" y="142" width="436" height="106" rx="10" fill="var(--surface)" stroke="var(--accent-border)" stroke-width="1.5" />
+          <text x="530" y="165" font-family="var(--font-sans)" font-size="12" font-weight="700" fill="var(--accent)">Fast Loop stages +</text>
+          <text x="530" y="186" font-family="var(--font-mono)" font-size="11.5" fill="var(--text)">• All unittest suites (tests + optimize + observer)</text>
+          <text x="530" y="205" font-family="var(--font-mono)" font-size="11.5" fill="var(--text)">• tests/test_integration_e2e.py</text>
+          <text x="530" y="224" font-family="var(--font-mono)" font-size="11.5" fill="var(--text)">• tests/test_performance.py  &amp;  tests/test_security.py</text>
+
+          <!-- Shared Mock Services Box -->
+          <rect x="242" y="264" width="708" height="48" rx="9" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.6" stroke-dasharray="5 3" />
+          <text x="260" y="285" font-family="var(--font-sans)" font-size="12" font-weight="700" fill="var(--purple)">Shared Mock Services:</text>
+          <text x="415" y="285" font-family="var(--font-mono)" font-size="11.5" font-weight="600" fill="var(--text)">tests/mocks/*</text>
+          <text x="260" y="302" font-family="var(--font-mono)" font-size="11" fill="var(--text-secondary)">MockLangfuseServer (127.0.0.1:0) + FakeBinDir (PATH isolation) + TempGitRepo (git + worktrees)</text>
+
+          <!-- Dashed feed arrows from Mocks up to Full Loop tests -->
+          <path d="M 650 264 L 650 251" fill="none" stroke="var(--purple)" stroke-width="1.8" stroke-dasharray="3 2" marker-end="url(#arrow-purple)" />
+          <path d="M 760 264 L 760 251" fill="none" stroke="var(--purple)" stroke-width="1.8" stroke-dasharray="3 2" marker-end="url(#arrow-purple)" />
+          <path d="M 870 264 L 870 251" fill="none" stroke="var(--purple)" stroke-width="1.8" stroke-dasharray="3 2" marker-end="url(#arrow-purple)" />
+
+          <!-- Lane 2 Background: GitHub Actions CI -->
+          <rect x="12" y="346" width="956" height="202" rx="12" fill="var(--surface-muted)" stroke="var(--border)" stroke-width="1.5" />
+          <text x="28" y="370" font-family="var(--font-sans)" font-size="12" font-weight="700" fill="var(--text-muted)" letter-spacing="0.06em">AUTOMATED GITHUB ACTIONS CI (.github/workflows/verify.yml)</text>
+
+          <!-- Node: Git push / PR -->
+          <rect x="28" y="424" width="128" height="58" rx="10" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.8" />
+          <text x="92" y="450" text-anchor="middle" font-family="var(--font-sans)" font-size="13" font-weight="700" fill="var(--text)">Git push / PR</text>
+          <text x="92" y="468" text-anchor="middle" font-family="var(--font-sans)" font-size="11" fill="var(--text-muted)">concurrency cancel</text>
+
+          <path d="M 156 453 L 188 453" fill="none" stroke="var(--border-strong)" stroke-width="1.8" marker-end="url(#arrow)" />
+
+          <!-- Node: verify.yml -->
+          <rect x="192" y="420" width="168" height="66" rx="10" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.8" />
+          <text x="276" y="446" text-anchor="middle" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--accent)">verify.yml</text>
+          <text x="276" y="464" text-anchor="middle" font-family="var(--font-sans)" font-size="11" fill="var(--text-muted)">permissions: contents: read</text>
+          <text x="276" y="478" text-anchor="middle" font-family="var(--font-sans)" font-size="10.5" fill="var(--text-muted)">5 parallel jobs</text>
+
+          <!-- Fan-out to 5 Parallel Jobs -->
+          <path d="M 360 453 C 384 453, 384 398, 412 398" fill="none" stroke="var(--border-strong)" stroke-width="1.6" marker-end="url(#arrow)" />
+          <path d="M 360 453 C 384 453, 384 426, 412 426" fill="none" stroke="var(--border-strong)" stroke-width="1.6" marker-end="url(#arrow)" />
+          <path d="M 360 453 L 412 454" fill="none" stroke="var(--border-strong)" stroke-width="1.6" marker-end="url(#arrow)" />
+          <path d="M 360 453 C 384 453, 384 482, 412 482" fill="none" stroke="var(--border-strong)" stroke-width="1.6" marker-end="url(#arrow)" />
+          <path d="M 360 453 C 384 453, 384 514, 412 514" fill="none" stroke="var(--border-strong)" stroke-width="1.6" marker-end="url(#arrow)" />
+
+          <!-- 5 Parallel Job Pills -->
+          <rect x="416" y="384" width="318" height="26" rx="6" fill="var(--surface)" stroke="var(--accent-border)" stroke-width="1.4" />
+          <text x="428" y="401" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--accent)">lint-and-contract</text>
+          <text x="556" y="401" font-family="var(--font-sans)" font-size="10.5" fill="var(--text-muted)">ruff (pyproject) + shellcheck + contract</text>
+
+          <rect x="416" y="414" width="318" height="24" rx="6" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+          <text x="428" y="430" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--text)">unit</text>
+          <text x="556" y="430" font-family="var(--font-sans)" font-size="10.5" fill="var(--text-muted)">all 4 suites + new unit tests</text>
+
+          <rect x="416" y="442" width="318" height="24" rx="6" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+          <text x="428" y="458" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--text)">integration</text>
+          <text x="556" y="458" font-family="var(--font-sans)" font-size="10.5" fill="var(--text-muted)">Claude + Gemini/Agy E2E</text>
+
+          <rect x="416" y="470" width="318" height="24" rx="6" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+          <text x="428" y="486" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--text)">security</text>
+          <text x="556" y="486" font-family="var(--font-sans)" font-size="10.5" fill="var(--text-muted)">test_security.py + bandit</text>
+
+          <rect x="416" y="498" width="318" height="28" rx="6" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+          <text x="428" y="516" font-family="var(--font-mono)" font-size="11.5" font-weight="700" fill="var(--text)">performance</text>
+          <text x="556" y="516" font-family="var(--font-sans)" font-size="10.5" fill="var(--text-muted)">DD_PERF_MULTIPLIER=2.0</text>
+
+          <!-- Fan-in to ci-gate -->
+          <path d="M 734 398 C 762 398, 762 453, 790 453" fill="none" stroke="var(--green)" stroke-width="1.6" marker-end="url(#arrow-green)" />
+          <path d="M 734 426 C 762 426, 762 453, 790 453" fill="none" stroke="var(--green)" stroke-width="1.6" marker-end="url(#arrow-green)" />
+          <path d="M 734 454 L 790 453" fill="none" stroke="var(--green)" stroke-width="1.6" marker-end="url(#arrow-green)" />
+          <path d="M 734 482 C 762 482, 762 453, 790 453" fill="none" stroke="var(--green)" stroke-width="1.6" marker-end="url(#arrow-green)" />
+          <path d="M 734 514 C 762 514, 762 453, 790 453" fill="none" stroke="var(--green)" stroke-width="1.6" marker-end="url(#arrow-green)" />
+
+          <!-- Node: ci-gate -->
+          <rect x="794" y="418" width="156" height="70" rx="10" fill="var(--green-soft)" stroke="var(--green)" stroke-width="2" />
+          <text x="872" y="446" text-anchor="middle" font-family="var(--font-mono)" font-size="13.5" font-weight="700" fill="var(--green)">ci-gate</text>
+          <text x="872" y="465" text-anchor="middle" font-family="var(--font-sans)" font-size="11" fill="var(--text-secondary)">Single required</text>
+          <text x="872" y="479" text-anchor="middle" font-family="var(--font-sans)" font-size="11" fill="var(--text-secondary)">status check</text>
+        </svg>
+        <p class="diagram-caption">
+          Both the local runner and GitHub Actions CI share the same stdlib verification primitives and mock infrastructure.
+        </p>
+      </div>
+    </section>
+
+    <!-- ACCEPTANCE CRITERIA -->
+    <section id="acceptance" aria-labelledby="heading-acceptance">
+      <div class="section-header">
+        <h2 id="heading-acceptance">3. Acceptance Criteria</h2>
+        <div class="progress-bar-wrap">
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="10" aria-valuenow="0" id="criteria-progress-bar">
+            <div class="progress-fill" id="criteria-progress-fill"></div>
+          </div>
+          <span class="progress-text" id="criteria-progress-text">0 / 10 checked</span>
+          <button type="button" class="btn" id="reset-criteria" style="min-height: 28px; padding: 3px 9px; font-size: 12px;">Reset</button>
+        </div>
+      </div>
+
+      <ul class="criteria-list" id="criteria-list">
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-1" data-ac="1">
+          <label class="criteria-label" for="ac-1">
+            <span class="criteria-num">1.</span>
+            <span class="criteria-title">Fast local feedback loop:</span>
+            <code>python3 tools/dev_check.py --fast</code> runs static lint (<code>tools/lint_repo.py</code>), repository contract tests, and fast unit tests in <code>&lt; 3.0s</code> locally with zero network access and zero third-party packages.
+          </label>
+        </li>
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-2" data-ac="2">
+          <label class="criteria-label" for="ac-2">
+            <span class="criteria-num">2.</span>
+            <span class="criteria-title">Full local feedback loop:</span>
+            <code>python3 tools/dev_check.py --full</code> runs all 6 stages (<code>lint</code>, <code>contract</code>, <code>unit</code>, <code>integration</code>, <code>perf</code>, <code>security</code>) in <code>&lt; 20s</code> locally and emits a machine-readable summary with <code>--json</code>.
+          </label>
+        </li>
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-3" data-ac="3">
+          <label class="criteria-label" for="ac-3">
+            <span class="criteria-num">3.</span>
+            <span class="criteria-title">Linters:</span>
+            <code>python3 tools/lint_repo.py</code> validates Python syntax (<code>compileall</code> incl. <code>hooks/</code> and <code>agy-plugin/hooks/</code>), shell syntax (<code>bash -n</code> incl. <code>install.sh</code> and <code>install-agy.sh</code>), strict JSON (UTF-8, no duplicate keys), and Python AST hygiene (no unclosed <code>open()</code> outside <code>with</code>, no bare <code>except:</code>). With <code>--strict-tools</code> (CI), enforces <code>ruff check</code> (using <code>pyproject.toml</code>) and <code>shellcheck</code>.
+          </label>
+        </li>
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-4" data-ac="4">
+          <label class="criteria-label" for="ac-4">
+            <span class="criteria-num">4.</span>
+            <span class="criteria-title">Dual-runtime repo contract tests:</span>
+            <code>tests/test_repository_contract.py</code> enforces first-class parity across Claude (<code>agents/</code>, <code>hooks/</code>, <code>settings/settings-snippet.json</code>, <code>install.sh</code>) and Gemini/Antigravity (<code>agy-plugin/agents/</code>, <code>agy-plugin/hooks/</code>, <code>agy-plugin/{plugin,hooks,mcp_config}.json</code>, <code>agy-plugin/rules/AGENTS.md</code>, <code>install-agy.sh</code>), verifies every configured hook script exists across both runtimes, validates installer source paths, and verifies <code>sandbox/Dockerfile</code> <code>COPY</code> sources.
+          </label>
+        </li>
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-5" data-ac="5">
+          <label class="criteria-label" for="ac-5">
+            <span class="criteria-num">5.</span>
+            <span class="criteria-title">Mock services:</span>
+            <code>tests/mocks/</code> provides <code>MockLangfuseServer</code> (<code>127.0.0.1:0</code>, clean teardown), <code>FakeBinDir</code> (<code>PATH</code> isolation + call log), and <code>TempGitRepo</code> (git repos + worktrees with clean teardown).
+          </label>
+        </li>
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-6" data-ac="6">
+          <label class="criteria-label" for="ac-6">
+            <span class="criteria-num">6.</span>
+            <span class="criteria-title">Unit tests:</span>
+            All 4 existing suites (376 tests) plus new unit tests (<code>tests/test_lint_repo.py</code>, <code>tests/test_dev_check.py</code>, <code>tests/test_mocks.py</code>) pass with zero errors.
+          </label>
+        </li>
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-7" data-ac="7">
+          <label class="criteria-label" for="ac-7">
+            <span class="criteria-num">7.</span>
+            <span class="criteria-title">Dual-runtime integration tests:</span>
+            <code>tests/test_integration_e2e.py</code> proves both runtimes end-to-end: (a) Claude runtime (<code>install.sh --no-plugins</code> into isolated temp <code>HOME</code> + Claude hooks), (b) Gemini/Antigravity runtime (<code>install-agy.sh</code> idempotency, backups, mocked <code>agy plugin validate</code>, and Antigravity hook chain: <code>agy_readonly_guard</code>, <code>agy_live_key_guard</code>, <code>agy_evidence_gate</code>, <code>agy_langfuse_trace</code> against <code>TempGitRepo</code> + <code>MockLangfuseServer</code> with <code>207</code> success and <code>500</code> fail-open), and (c) <code>hooks/verification.py run</code> + <code>finalize --require-ci</code> against <code>TempGitRepo</code> + mocked <code>gh</code>.
+          </label>
+        </li>
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-8" data-ac="8">
+          <label class="criteria-label" for="ac-8">
+            <span class="criteria-num">8.</span>
+            <span class="criteria-title">Performance tests:</span>
+            <code>tests/test_performance.py</code> with <code>DD_PERF_MULTIPLIER</code> (<code>1.0</code> local, <code>2.0</code> CI): PreToolUse guards across both runtimes (<code>live_key_guard.py</code>, <code>agy_live_key_guard.py</code>, <code>agy_readonly_guard.py</code>) p95 cold-subprocess latency <code>&lt;= 150ms * multiplier</code> (<code>150ms</code> local / <code>300ms</code> CI); <code>tools/lint_repo.py</code> <code>&lt;= 1500ms * multiplier</code>; slow/unreachable telemetry endpoints do not hang Stop hooks.
+          </label>
+        </li>
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-9" data-ac="9">
+          <label class="criteria-label" for="ac-9">
+            <span class="criteria-num">9.</span>
+            <span class="criteria-title">Security tests:</span>
+            <code>tests/test_security.py</code> static AST scans reject <code>shell=True</code>, <code>eval</code>, <code>exec</code>, <code>pickle.loads</code>, <code>os.system</code> in runtime code and live secret literals in tracked files; dynamic adversarial tests cover both Claude and Gemini/Antigravity guards (fail closed on malformed/traversal payloads) and telemetry redaction for both Anthropic and Gemini/Google API key patterns (<code>ANTHROPIC_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>GOOGLE_API_KEY</code>, <code>sk-ant-...</code>, <code>AIza...</code>) while failing open. CI also runs <code>bandit</code>.
+          </label>
+        </li>
+        <li class="criteria-item">
+          <input type="checkbox" id="ac-10" data-ac="10">
+          <label class="criteria-label" for="ac-10">
+            <span class="criteria-num">10.</span>
+            <span class="criteria-title">Automated GitHub Actions CI:</span>
+            <code>.github/workflows/verify.yml</code> runs parallel jobs (<code>lint-and-contract</code> with <code>ruff</code> + <code>pyproject.toml</code> + <code>shellcheck</code>, <code>unit</code>, <code>integration</code>, <code>security</code> with <code>tests/test_security.py</code> + <code>bandit</code>, <code>performance</code> with <code>DD_PERF_MULTIPLIER=2.0</code>) on <code>push</code>/<code>pull_request</code> with <code>permissions: { contents: read }</code>, <code>concurrency</code> cancellation, and a single <code>ci-gate</code> summary job.
+          </label>
+        </li>
+      </ul>
+    </section>
+
+    <!-- IMPLEMENTATION STEPS -->
+    <section id="steps" aria-labelledby="heading-steps">
+      <div class="section-header">
+        <h2 id="heading-steps">4. Implementation Steps</h2>
+        <span class="badge badge-green">Steps 1, 2, 3 Parallel</span>
+      </div>
+
+      <div class="filter-bar" role="region" aria-label="Filter implementation steps">
+        <div class="filter-group" id="owner-filters">
+          <span class="filter-label">Owner:</span>
+          <button type="button" class="chip-btn" data-filter-owner="all" aria-pressed="true">All</button>
+          <button type="button" class="chip-btn" data-filter-owner="feature-builder" aria-pressed="false">feature-builder</button>
+          <button type="button" class="chip-btn" data-filter-owner="test-writer" aria-pressed="false">test-writer</button>
+          <button type="button" class="chip-btn" data-filter-owner="security-reviewer" aria-pressed="false">security-reviewer</button>
+          <button type="button" class="chip-btn" data-filter-owner="code-reviewer" aria-pressed="false">code-reviewer</button>
+        </div>
+
+        <div class="filter-group" id="phase-filters">
+          <span class="filter-label">Wave:</span>
+          <button type="button" class="chip-btn" data-filter-phase="all" aria-pressed="true">All</button>
+          <button type="button" class="chip-btn" data-filter-phase="parallel" aria-pressed="false">Parallel (1–3)</button>
+          <button type="button" class="chip-btn" data-filter-phase="dependent" aria-pressed="false">Dependent (4–8)</button>
+          <button type="button" class="chip-btn" data-filter-phase="review" aria-pressed="false">Review (9)</button>
+        </div>
+
+        <span class="filter-count" id="steps-count">Showing 9 of 9 steps</span>
+      </div>
+
+      <div class="steps-grid" id="steps-grid">
+        <!-- Step 1 -->
+        <article class="step-card" data-owners="feature-builder" data-phase="parallel">
+          <div class="step-top">
+            <div class="step-title-wrap">
+              <span class="step-num">1</span>
+              <h3 class="step-title">Stdlib Repo Linter &amp; Ruff Config (<code>tools/lint_repo.py</code> + <code>pyproject.toml</code>)</h3>
+            </div>
+            <div class="step-badges">
+              <span class="badge badge-blue">feature-builder</span>
+              <span class="badge badge-green">Parallel (Steps 1–3)</span>
+            </div>
+          </div>
+          <div class="step-meta-rows">
+            <div class="step-row">
+              <span class="step-key">Files</span>
+              <div class="step-val">
+                <span class="badge badge-green">NEW</span> <code>tools/lint_repo.py</code> &nbsp;
+                <span class="badge badge-green">NEW</span> <code>pyproject.toml</code> (<code>ruff</code> config, locked in) &nbsp;
+                <span class="badge badge-green">NEW</span> <code>tests/test_lint_repo.py</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Signatures</span>
+              <div class="step-val">
+                <code>check_python_syntax</code>, <code>check_python_ast</code>, <code>check_shell_syntax</code>, <code>check_json_files</code>, <code>check_external_tools</code>;
+                CLI: <code>python3 tools/lint_repo.py [--strict-tools] [--json]</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Test</span>
+              <div class="step-val">
+                <div class="cmd-box">
+                  <code>python3 -m unittest tests/test_lint_repo.py -v</code>
+                  <button type="button" class="copy-btn" data-copy="python3 -m unittest tests/test_lint_repo.py -v">Copy</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Step 2 -->
+        <article class="step-card" data-owners="test-writer" data-phase="parallel">
+          <div class="step-top">
+            <div class="step-title-wrap">
+              <span class="step-num">2</span>
+              <h3 class="step-title">Dual-Runtime Repository Contract Tests (<code>tests/test_repository_contract.py</code>)</h3>
+            </div>
+            <div class="step-badges">
+              <span class="badge badge-purple">test-writer</span>
+              <span class="badge badge-green">Parallel (Steps 1–3)</span>
+            </div>
+          </div>
+          <div class="step-meta-rows">
+            <div class="step-row">
+              <span class="step-key">Files</span>
+              <div class="step-val">
+                <span class="badge badge-amber">MODIFY</span> <code>tests/test_repository_contract.py</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Dual-Runtime</span>
+              <div class="step-val">
+                Enforces parity across Claude (<code>agents/</code>, <code>hooks/</code>, <code>settings/settings-snippet.json</code>, <code>install.sh</code>) and Gemini/Antigravity (<code>agy-plugin/agents/</code>, <code>agy-plugin/hooks/</code>, <code>agy-plugin/{plugin,hooks,mcp_config}.json</code>, <code>agy-plugin/rules/AGENTS.md</code>, <code>install-agy.sh</code>).
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">New Assertions</span>
+              <div class="step-val">
+                <code>test_claude_and_agy_agents_have_filename_parity</code>,
+                <code>test_agy_plugin_manifests_are_valid</code>,
+                <code>test_every_configured_hook_script_exists</code>,
+                <code>test_installers_reference_existing_files_and_hooks</code>,
+                <code>test_sandbox_dockerfile_copy_sources_exist</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Test</span>
+              <div class="step-val">
+                <div class="cmd-box">
+                  <code>python3 -m unittest tests/test_repository_contract.py -v</code>
+                  <button type="button" class="copy-btn" data-copy="python3 -m unittest tests/test_repository_contract.py -v">Copy</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Step 3 -->
+        <article class="step-card" data-owners="feature-builder" data-phase="parallel">
+          <div class="step-top">
+            <div class="step-title-wrap">
+              <span class="step-num">3</span>
+              <h3 class="step-title">Reusable Local Mock Services (<code>tests/mocks/</code>)</h3>
+            </div>
+            <div class="step-badges">
+              <span class="badge badge-blue">feature-builder</span>
+              <span class="badge badge-green">Parallel (Steps 1–3)</span>
+            </div>
+          </div>
+          <div class="step-meta-rows">
+            <div class="step-row">
+              <span class="step-key">Files</span>
+              <div class="step-val">
+                <span class="badge badge-green">NEW</span> <code>tests/mocks/__init__.py</code>,
+                <code>tests/mocks/langfuse_server.py</code>,
+                <code>tests/mocks/fake_cli.py</code>,
+                <code>tests/mocks/git_sandbox.py</code>,
+                <code>tests/test_mocks.py</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Signatures</span>
+              <div class="step-val">
+                <code>MockLangfuseServer</code>, <code>FakeBinDir</code>, <code>TempGitRepo</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Test</span>
+              <div class="step-val">
+                <div class="cmd-box">
+                  <code>python3 -m unittest tests/test_mocks.py -v</code>
+                  <button type="button" class="copy-btn" data-copy="python3 -m unittest tests/test_mocks.py -v">Copy</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Step 4 -->
+        <article class="step-card" data-owners="test-writer" data-phase="dependent">
+          <div class="step-top">
+            <div class="step-title-wrap">
+              <span class="step-num">4</span>
+              <h3 class="step-title">Dual-Runtime End-to-End Integration Tests (<code>tests/test_integration_e2e.py</code>)</h3>
+            </div>
+            <div class="step-badges">
+              <span class="badge badge-purple">test-writer</span>
+              <span class="badge badge-neutral">Depends on Step 3</span>
+            </div>
+          </div>
+          <div class="step-meta-rows">
+            <div class="step-row">
+              <span class="step-key">Files</span>
+              <div class="step-val">
+                <span class="badge badge-green">NEW</span> <code>tests/test_integration_e2e.py</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Coverage</span>
+              <div class="step-val">
+                Explicitly tests both runtimes end-to-end: <strong>Claude</strong> (<code>install.sh --no-plugins</code> + Claude hooks) and <strong>Gemini/Antigravity</strong> (<code>install-agy.sh</code> + Antigravity hook chain + mocked <code>agy plugin validate</code>), plus <code>hooks/verification.py run</code> + <code>finalize --require-ci</code>.
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Test</span>
+              <div class="step-val">
+                <div class="cmd-box">
+                  <code>python3 -m unittest tests/test_integration_e2e.py -v</code>
+                  <button type="button" class="copy-btn" data-copy="python3 -m unittest tests/test_integration_e2e.py -v">Copy</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Step 5 -->
+        <article class="step-card" data-owners="test-writer" data-phase="dependent">
+          <div class="step-top">
+            <div class="step-title-wrap">
+              <span class="step-num">5</span>
+              <h3 class="step-title">Performance &amp; Latency Budget Tests (<code>tests/test_performance.py</code>)</h3>
+            </div>
+            <div class="step-badges">
+              <span class="badge badge-purple">test-writer</span>
+              <span class="badge badge-neutral">Depends on Steps 1, 3</span>
+            </div>
+          </div>
+          <div class="step-meta-rows">
+            <div class="step-row">
+              <span class="step-key">Files</span>
+              <div class="step-val">
+                <span class="badge badge-green">NEW</span> <code>tests/test_performance.py</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Budgets</span>
+              <div class="step-val">
+                <code>DD_PERF_MULTIPLIER</code> (<code>1.0</code> local / <code>2.0</code> CI): Claude &amp; Gemini/Antigravity PreToolUse guards p95 <code>&lt;= 150ms * multiplier</code> (<code>300ms</code> CI); <code>tools/lint_repo.py</code> <code>&lt;= 1500ms * multiplier</code>.
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Test</span>
+              <div class="step-val">
+                <div class="cmd-box">
+                  <code>python3 -m unittest tests/test_performance.py -v</code>
+                  <button type="button" class="copy-btn" data-copy="python3 -m unittest tests/test_performance.py -v">Copy</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Step 6 -->
+        <article class="step-card" data-owners="security-reviewer test-writer" data-phase="dependent">
+          <div class="step-top">
+            <div class="step-title-wrap">
+              <span class="step-num">6</span>
+              <h3 class="step-title">Dual-Runtime Security Tests (<code>tests/test_security.py</code>)</h3>
+            </div>
+            <div class="step-badges">
+              <span class="badge badge-red">security-reviewer</span>
+              <span class="badge badge-purple">test-writer</span>
+              <span class="badge badge-neutral">Depends on Step 3</span>
+            </div>
+          </div>
+          <div class="step-meta-rows">
+            <div class="step-row">
+              <span class="step-key">Files</span>
+              <div class="step-val">
+                <span class="badge badge-green">NEW</span> <code>tests/test_security.py</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Coverage</span>
+              <div class="step-val">
+                Static AST &amp; secret scans plus adversarial tests for both <strong>Claude and Gemini/Antigravity</strong> guards and telemetry redaction covering Anthropic and Gemini/Google API key patterns (<code>ANTHROPIC_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>GOOGLE_API_KEY</code>, <code>sk-ant-...</code>, <code>AIza...</code>).
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Test</span>
+              <div class="step-val">
+                <div class="cmd-box">
+                  <code>python3 -m unittest tests/test_security.py -v</code>
+                  <button type="button" class="copy-btn" data-copy="python3 -m unittest tests/test_security.py -v">Copy</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Step 7 -->
+        <article class="step-card" data-owners="feature-builder" data-phase="dependent">
+          <div class="step-top">
+            <div class="step-title-wrap">
+              <span class="step-num">7</span>
+              <h3 class="step-title">Tiered Fast Local Feedback Runner (<code>tools/dev_check.py</code>)</h3>
+            </div>
+            <div class="step-badges">
+              <span class="badge badge-blue">feature-builder</span>
+              <span class="badge badge-neutral">Depends on Steps 1–6</span>
+            </div>
+          </div>
+          <div class="step-meta-rows">
+            <div class="step-row">
+              <span class="step-key">Files</span>
+              <div class="step-val">
+                <span class="badge badge-green">NEW</span> <code>tools/dev_check.py</code> &nbsp;
+                <span class="badge badge-green">NEW</span> <code>tests/test_dev_check.py</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Signatures</span>
+              <div class="step-val">
+                <code>STAGES</code>, <code>FAST_STAGES</code>, <code>run_stages</code>;
+                CLI: <code>python3 tools/dev_check.py [--fast | --full | --ci | --stage ...] [--fail-fast] [--json]</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Test</span>
+              <div class="step-val">
+                <div class="cmd-box">
+                  <code>python3 -m unittest tests/test_dev_check.py -v &amp;&amp; python3 tools/dev_check.py --fast</code>
+                  <button type="button" class="copy-btn" data-copy="python3 -m unittest tests/test_dev_check.py -v && python3 tools/dev_check.py --fast">Copy</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Step 8 -->
+        <article class="step-card" data-owners="feature-builder" data-phase="dependent">
+          <div class="step-top">
+            <div class="step-title-wrap">
+              <span class="step-num">8</span>
+              <h3 class="step-title">Automated GitHub Actions CI (<code>.github/workflows/verify.yml</code>)</h3>
+            </div>
+            <div class="step-badges">
+              <span class="badge badge-blue">feature-builder</span>
+              <span class="badge badge-neutral">Depends on Step 7</span>
+            </div>
+          </div>
+          <div class="step-meta-rows">
+            <div class="step-row">
+              <span class="step-key">Files</span>
+              <div class="step-val">
+                <span class="badge badge-amber">MODIFY</span> <code>.github/workflows/verify.yml</code>
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">CI Choices</span>
+              <div class="step-val">
+                Enforces <code>ruff</code> (with <code>pyproject.toml</code>) + <code>shellcheck</code>, runs <code>bandit</code> alongside <code>tests/test_security.py</code>, and sets <code>DD_PERF_MULTIPLIER=2.0</code> (<code>150ms</code> local &rarr; <code>300ms</code> CI).
+              </div>
+            </div>
+            <div class="step-row">
+              <span class="step-key">Test</span>
+              <div class="step-val">
+                <div class="cmd-box">
+                  <code>python3 tools/dev_check.py --full</code>
+                  <button type="button" class="copy-btn" data-copy="python3 tools/dev_check.py --full">Copy</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Step 9 -->
+        <article class="step-card" data-owners="code-reviewer security-reviewer" data-phase="review">
+          <div class="step-top">
+            <div class="step-title-wrap">
+              <span class="step-num">9</span>
+              <h3 class="step-title">Post-Build Code &amp; Security Review</h3>
+            </div>
+            <div class="step-badges">
+              <span class="badge badge-amber">code-reviewer</span>
+              <span class="badge badge-red">security-reviewer</span>
+              <span class="badge badge-green">Parallel</span>
+            </div>
+          </div>
+          <div class="step-meta-rows">
+            <div class="step-row">
+              <span class="step-key">Scope</span>
+              <div class="step-val">
+                Full <code>git diff &lt;base&gt;...HEAD</code>
+              </div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- DECISIONS -->
+    <section id="decisions" aria-labelledby="heading-decisions">
+      <div class="section-header">
+        <h2 id="heading-decisions">5. Decisions &amp; Open Questions</h2>
+        <div class="step-badges">
+          <span class="badge badge-amber">1 Open</span>
+          <span class="badge badge-green">3 Locked In</span>
+        </div>
+      </div>
+
+      <div class="decisions-grid">
+        <div class="decision-card">
+          <div class="decision-header">
+            <span class="decision-num">Decision 1</span>
+            <span class="badge badge-amber">Open &mdash; Needs Approval</span>
+          </div>
+          <h3 class="decision-title">Branch strategy</h3>
+          <p>
+            Commit/stash uncommitted Langfuse/Repomix changes on <code>feat/task-state-checkpoints</code> first, or branch cleanly from <code>main</code>? (Only remaining open decision before implementation starts.)
+          </p>
+        </div>
+
+        <div class="decision-card locked">
+          <div class="decision-header">
+            <span class="decision-num">Decision 2</span>
+            <span class="badge badge-green">Decided / Locked In</span>
+          </div>
+          <h3 class="decision-title">External linters in CI</h3>
+          <p>
+            <strong>Chosen:</strong> Stdlib locally (auto-detecting <code>ruff</code>/<code>shellcheck</code>) + enforce <code>ruff</code> &amp; <code>shellcheck</code> in CI with <code>pyproject.toml</code>.
+          </p>
+        </div>
+
+        <div class="decision-card locked">
+          <div class="decision-header">
+            <span class="decision-num">Decision 3</span>
+            <span class="badge badge-green">Decided / Locked In</span>
+          </div>
+          <h3 class="decision-title">Security tooling in CI</h3>
+          <p>
+            <strong>Chosen:</strong> Stdlib <code>tests/test_security.py</code> + <code>bandit</code> in GitHub Actions CI.
+          </p>
+        </div>
+
+        <div class="decision-card locked">
+          <div class="decision-header">
+            <span class="decision-num">Decision 4</span>
+            <span class="badge badge-green">Decided / Locked In</span>
+          </div>
+          <h3 class="decision-title">CI Performance multiplier</h3>
+          <p>
+            <strong>Chosen:</strong> <code>DD_PERF_MULTIPLIER=2.0</code> (<code>150ms</code> local &rarr; <code>300ms</code> CI).
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span>Standalone plan document &middot; <code>docs/plans/2026-12-11-ci-and-local-feedback-loop.html</code></span>
+      <span>Zero external assets &middot; Works offline &amp; print-ready</span>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      // Safe localStorage wrapper
+      function getStorage(key) {
+        try { return window.localStorage.getItem(key); } catch (_) { return null; }
+      }
+      function setStorage(key, val) {
+        try { window.localStorage.setItem(key, val); } catch (_) {}
+      }
+
+      // 1. Theme Toggle
+      var root = document.documentElement;
+      var themeToggle = document.getElementById("theme-toggle");
+      var themeIcon = document.getElementById("theme-icon");
+      var themeLabel = document.getElementById("theme-label");
+
+      function applyTheme(theme) {
+        root.setAttribute("data-theme", theme);
+        var isDark = theme === "dark";
+        themeIcon.textContent = isDark ? "☀" : "☾";
+        themeLabel.textContent = isDark ? "Light" : "Dark";
+        themeToggle.setAttribute("aria-pressed", String(isDark));
+      }
+
+      var savedTheme = getStorage("dd-plan-theme");
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      applyTheme(savedTheme || (prefersDark ? "dark" : "light"));
+
+      themeToggle.addEventListener("click", function () {
+        var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        applyTheme(next);
+        setStorage("dd-plan-theme", next);
+      });
+
+      // Print button
+      document.getElementById("print-btn").addEventListener("click", function () {
+        window.print();
+      });
+
+      // 2. Interactive Acceptance Criteria Checklist
+      var checkboxes = Array.prototype.slice.call(document.querySelectorAll('#criteria-list input[type="checkbox"]'));
+      var progressFill = document.getElementById("criteria-progress-fill");
+      var progressText = document.getElementById("criteria-progress-text");
+      var progressBar = document.getElementById("criteria-progress-bar");
+      var resetBtn = document.getElementById("reset-criteria");
+      var storageKey = "dd-plan-ci-ac-v1";
+
+      function loadCheckedState() {
+        var raw = getStorage(storageKey);
+        if (!raw) return {};
+        try { return JSON.parse(raw) || {}; } catch (_) { return {}; }
+      }
+
+      function updateChecklistUI() {
+        var checkedCount = 0;
+        var state = {};
+        checkboxes.forEach(function (cb) {
+          var item = cb.closest(".criteria-item");
+          if (cb.checked) {
+            checkedCount += 1;
+            item.classList.add("checked");
+            state[cb.dataset.ac] = true;
+          } else {
+            item.classList.remove("checked");
+          }
+        });
+        var pct = Math.round((checkedCount / checkboxes.length) * 100);
+        progressFill.style.width = pct + "%";
+        progressText.textContent = checkedCount + " / " + checkboxes.length + " checked";
+        progressBar.setAttribute("aria-valuenow", String(checkedCount));
+        setStorage(storageKey, JSON.stringify(state));
+      }
+
+      var initialState = loadCheckedState();
+      checkboxes.forEach(function (cb) {
+        if (initialState[cb.dataset.ac]) cb.checked = true;
+        cb.addEventListener("change", updateChecklistUI);
+      });
+      updateChecklistUI();
+
+      resetBtn.addEventListener("click", function () {
+        checkboxes.forEach(function (cb) { cb.checked = false; });
+        updateChecklistUI();
+      });
+
+      // 3. Step Filters (Owner + Wave)
+      var activeOwner = "all";
+      var activePhase = "all";
+      var ownerBtns = Array.prototype.slice.call(document.querySelectorAll("[data-filter-owner]"));
+      var phaseBtns = Array.prototype.slice.call(document.querySelectorAll("[data-filter-phase]"));
+      var stepCards = Array.prototype.slice.call(document.querySelectorAll("#steps-grid .step-card"));
+      var stepsCount = document.getElementById("steps-count");
+
+      function applyStepFilters() {
+        var visible = 0;
+        stepCards.forEach(function (card) {
+          var owners = (card.getAttribute("data-owners") || "").split(/\s+/);
+          var phase = card.getAttribute("data-phase") || "";
+          var matchOwner = activeOwner === "all" || owners.indexOf(activeOwner) !== -1;
+          var matchPhase = activePhase === "all" || phase === activePhase;
+          var show = matchOwner && matchPhase;
+          card.hidden = !show;
+          if (show) visible += 1;
+        });
+        stepsCount.textContent = "Showing " + visible + " of " + stepCards.length + " steps";
+      }
+
+      ownerBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activeOwner = btn.getAttribute("data-filter-owner");
+          ownerBtns.forEach(function (b) { b.setAttribute("aria-pressed", String(b === btn)); });
+          applyStepFilters();
+        });
+      });
+
+      phaseBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activePhase = btn.getAttribute("data-filter-phase");
+          phaseBtns.forEach(function (b) { b.setAttribute("aria-pressed", String(b === btn)); });
+          applyStepFilters();
+        });
+      });
+
+      // 4. Copy Command Buttons
+      var copyBtns = Array.prototype.slice.call(document.querySelectorAll(".copy-btn"));
+      copyBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var text = btn.getAttribute("data-copy") || "";
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              btn.textContent = "Copied";
+              setTimeout(function () { btn.textContent = "Copy"; }, 1400);
+            }).catch(function () {
+              btn.textContent = "Failed";
+              setTimeout(function () { btn.textContent = "Copy"; }, 1400);
+            });
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

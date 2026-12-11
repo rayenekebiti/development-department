@@ -27,7 +27,12 @@ End every turn with exactly one STATUS line, as the last line:
 - Never ask "should I continue?" when you can do the next step yourself.
 - The hook pauses after 12 automatic continues, 60 minutes, or 4 copies of the same next step. A user
   reply resets the budget. Do not try to bypass those limits.
-- When the user replies after a pause, re-read the plan and your last report, then continue.
+- When the user replies after a pause, or when resuming in a new session, run
+  `python3 -I "$HOME"/.claude/tools/development-department/task_state.py resume --project .`
+  (and re-read the plan), then continue.
+- Record the run with `task_state.py init`, track steps with `task_state.py task create/update`, and save
+  a `task_state.py checkpoint --summary "..." --next "..."` before pausing (`NEEDS YOU` / `BLOCKED`) or
+  after integrating each milestone so work survives quota limits or model switches.
 
 ## Team
 

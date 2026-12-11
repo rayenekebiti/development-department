@@ -124,6 +124,10 @@ CG="$(command -v codegraph || true)"
 if [ -n "$CG" ]; then
   if DO_NOT_TRACK=1 "$CG" telemetry off >/dev/null 2>&1; then echo "    CodeGraph telemetry: off"; fi
 fi
+if [ "$WITH_PLUGINS" = 1 ] && command -v repomix >/dev/null && command -v claude >/dev/null; then
+  claude mcp add --scope user repomix -- repomix --mcp >/dev/null 2>&1 || true
+  echo "    Repomix MCP registered"
+fi
 
 if [ "$WITH_PLUGINS" = 0 ]; then
   echo "6/6 Plugins skipped (--no-plugins). See README.md for the list."

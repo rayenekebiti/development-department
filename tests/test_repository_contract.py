@@ -65,6 +65,51 @@ class RepositoryContract(unittest.TestCase):
         self.assertIn("git diff <base>...<integrated>", lead)
         self.assertIn("git worktree remove --force", lead)
 
+    @staticmethod
+    def _frontmatter_value(path: Path, key: str) -> str | None:
+        lines = path.read_text().splitlines()
+        if not lines or lines[0].strip() != "---":
+            return None
+        prefix = f"{key}:"
+        for line in lines[1:]:
+            if line.strip() == "---":
+                break
+            if line.startswith(prefix):
+                return line.split(":", 1)[1].strip()
+        return None
+
+    def test_agy_agents_match_claude_model_tiers(self):
+        tier_map = {"haiku": "flash_lite", "sonnet": "flash", "opus": "pro"}
+
+        claude_agents = sorted((ROOT / "agents").glob("*.md"))
+        self.assertTrue(claude_agents)
+        for claude_path in claude_agents:
+            with self.subTest(agent=claude_path.name):
+                claude_model = self._frontmatter_value(claude_path, "model")
+                self.assertIn(claude_model, tier_map)
+                agy_path = ROOT / "agy-plugin" / "agents" / claude_path.name
+                self.assertTrue(agy_path.is_file(), f"Missing {agy_path}")
+                self.assertEqual(
+                    self._frontmatter_value(agy_path, "model"),
+                    tier_map[claude_model],
+                )
+
+    def test_agy_agents_declare_valid_effort(self):
+        valid_efforts = {"none", "low", "medium", "high", "xhigh", "max"}
+        high_effort_agents = {
+            "feature-planner.md",
+            "feature-builder.md",
+            "security-reviewer.md",
+        }
+        agy_agents = sorted((ROOT / "agy-plugin" / "agents").glob("*.md"))
+        self.assertEqual(len(agy_agents), 10)
+        for agy_path in agy_agents:
+            with self.subTest(agent=agy_path.name):
+                effort = self._frontmatter_value(agy_path, "effort")
+                self.assertIn(effort, valid_efforts)
+                expected = "high" if agy_path.name in high_effort_agents else "medium"
+                self.assertEqual(effort, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
