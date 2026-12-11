@@ -3,6 +3,8 @@ name: auth-payments
 description: "Owns identity, access and money: signup/login, sessions and cookies, OAuth/OIDC, MFA, password reset, role and permission checks, row-level security, API keys, Stripe checkout, subscriptions, webhooks and refunds - with abuse-case tests, test mode only. Not for page visuals (frontend-ux) or other business logic (feature-builder)."
 subagent: true
 mainAgent: false
+model: pro
+effort: medium
 tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 

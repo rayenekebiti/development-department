@@ -3,6 +3,8 @@ name: frontend-ux
 description: "Owns the presentation layer: components, pages, layout, styling, design tokens, UI state, form messages, responsiveness and WCAG 2.2 AA accessibility, verified with screenshots at 375/768/1440px. Not for API/business logic (feature-builder) or tokens, sessions and payment calls (auth-payments)."
 subagent: true
 mainAgent: false
+model: flash
+effort: medium
 tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 

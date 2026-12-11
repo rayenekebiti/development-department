@@ -3,6 +3,8 @@ name: test-writer
 description: "Adds coverage beyond the builder's first test: edge cases, error paths, permission cases, regression tests for reported bugs, E2E for critical journeys, property tests. Use after a feature is built, when a bug is reported, or for an under-tested module. Edits test files only; reports production bugs as failing tests."
 subagent: true
 mainAgent: false
+model: flash
+effort: medium
 tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 

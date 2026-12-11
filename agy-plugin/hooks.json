@@ -79,5 +79,14 @@
         "timeout": 120
       }
     ]
+  },
+  "langfuse-trace": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -I ./hooks/agy_langfuse_trace.py",
+        "timeout": 10
+      }
+    ]
   }
 }

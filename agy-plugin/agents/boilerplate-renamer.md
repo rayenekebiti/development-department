@@ -3,6 +3,8 @@ name: boilerplate-renamer
 description: "Zero-logic changes only: renames of symbols, files, routes and keys in every case form; moves with import fixes; scaffolds copied from an existing example. Use when the change is mechanical and fully specified. Not for new logic (feature-builder); asks before renaming a public API, DB column or URL."
 subagent: true
 mainAgent: false
+model: flash_lite
+effort: medium
 tools: [read_file, edit_file, write_file, run_command, manage_task]
 ---
 

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "rmx": {
+      "command": "repomix",
+      "args": ["--mcp"]
+    }
+  }
+}

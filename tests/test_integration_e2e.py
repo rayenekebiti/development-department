@@ -261,6 +261,7 @@ class TestAgyInstallerE2E(unittest.TestCase):
                         "team_loop.py",
                         "readonly_guard.py",
                         "evidence_gate.py",
+                        "langfuse_trace.py",
                     }
                 )
                 installed_hooks = sorted(p.name for p in (plugin_dest / "hooks").glob("*.py"))
