@@ -41,6 +41,20 @@
       }
     ]
   },
+  "test-integrity-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ./hooks/agy_test_integrity_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
   "format-on-write": {
     "PostToolUse": [
       {

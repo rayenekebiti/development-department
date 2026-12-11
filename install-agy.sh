@@ -26,6 +26,7 @@ cp "$HERE/hooks/format_if_configured.py" "$PLUGIN_DEST/hooks/format_if_configure
 cp "$HERE/hooks/team_loop.py" "$PLUGIN_DEST/hooks/team_loop.py"
 cp "$HERE/hooks/readonly_guard.py" "$PLUGIN_DEST/hooks/readonly_guard.py"
 cp "$HERE/hooks/evidence_gate.py" "$PLUGIN_DEST/hooks/evidence_gate.py"
+cp "$HERE/hooks/test_integrity.py" "$PLUGIN_DEST/hooks/test_integrity.py"
 cp "$HERE/hooks/langfuse_trace.py" "$PLUGIN_DEST/hooks/langfuse_trace.py"
 mkdir -p "$PLUGIN_DEST/tools"
 cp "$HERE/tools/"*.py "$PLUGIN_DEST/tools/"
