@@ -2,10 +2,8 @@ import copy
 import contextlib
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -459,10 +457,10 @@ class ArtifactTests(SyntheticExperiment):
             run["repository"] = "synthetic-repository-identity-canary"
         for usage in self.usage:
             usage["invocation_id"] = "synthetic-raw-invocation-canary"
-        report = self.compare()
+        self.compare()
         runs_root = self.root / "runs"
         with mock.patch("optimize.experiments.RUNS_ROOT", runs_root):
-            report, destination = evaluate_and_write(
+            _, destination = evaluate_and_write(
                 self.frozen, self.runs, self.usage, self.frozen["experiment_id"],
             )
             expected = {
@@ -494,7 +492,7 @@ class ArtifactTests(SyntheticExperiment):
         self.assertFalse((self.root / "settings.json").exists())
 
     def test_symlink_roots_and_experiment_directories_are_rejected(self):
-        report = self.compare()
+        self.compare()
         real = self.root / "real"
         real.mkdir()
         linked = self.root / "linked"
@@ -593,12 +591,12 @@ class CliTests(SyntheticExperiment):
         self.assertTrue((self.root / "runs" / self.frozen["experiment_id"] / "report.json").is_file())
 
     def test_staging_freezes_before_holdout_open_and_reads_it_once(self):
-        from optimize import cli
+        from optimize import cli, experiments
 
         events = []
         original_read = cli._read_object
-        original_freeze = cli.freeze_manifest
-        original_consume = cli.consume_holdout
+        original_freeze = experiments.freeze_manifest
+        original_consume = experiments.consume_holdout
 
         holdout_reads = []
 

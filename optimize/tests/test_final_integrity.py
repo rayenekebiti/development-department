@@ -10,7 +10,7 @@ from unittest import mock
 import optimize.experiments as experiments
 from optimize.candidates import build_candidate
 from optimize.experiments import (
-    _campaign_budget, _validate_report, compare_experiment, rehash_report,
+    _campaign_budget, _validate_report, rehash_report,
 )
 from optimize.manifests import freeze_manifest
 from optimize.schemas import (

@@ -11,7 +11,6 @@ import argparse
 import datetime as dt
 import difflib
 import json
-import os
 import re
 import subprocess
 import sys

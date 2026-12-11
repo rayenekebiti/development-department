@@ -11,7 +11,6 @@ from optimize.schemas import (
     _is_missing,
     canonical_json,
     decimal_string,
-    missing,
 )
 
 

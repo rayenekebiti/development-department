@@ -1,8 +1,64 @@
 import json
 from pathlib import Path
+import re
+import shlex
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _extract_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """Parse simple key: value YAML frontmatter from a markdown file."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return {}, text
+    meta: dict[str, str] = {}
+    for line in lines[1:end_idx]:
+        if ":" in line:
+            key, _, value = line.partition(":")
+            meta[key.strip()] = value.strip()
+    body = "\n".join(lines[end_idx + 1 :]).strip()
+    return meta, body
+
+
+def _iter_hook_commands(node: object) -> list[str]:
+    """Recursively collect every command string from a hook config structure."""
+    commands: list[str] = []
+    if isinstance(node, dict):
+        cmd = node.get("command")
+        if isinstance(cmd, str):
+            commands.append(cmd)
+        for value in node.values():
+            commands.extend(_iter_hook_commands(value))
+    elif isinstance(node, list):
+        for item in node:
+            commands.extend(_iter_hook_commands(item))
+    return commands
+
+
+def _extract_installer_here_paths(script_text: str) -> list[str]:
+    """Extract repo-relative paths referenced via $HERE in a shell installer."""
+    pattern = re.compile(r'"\$HERE"(/[^\s";|&]+)|"\$HERE/([^"\s;|&\)]+)"([^\s";|&\)]*)')
+    paths: list[str] = []
+    for line in script_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for match in pattern.finditer(line):
+            if match.group(1) is not None:
+                rel = match.group(1).lstrip("/")
+            else:
+                rel = (match.group(2) + (match.group(3) or "")).lstrip("/")
+            if rel:
+                paths.append(rel)
+    return paths
 
 
 class RepositoryContract(unittest.TestCase):
@@ -64,6 +120,170 @@ class RepositoryContract(unittest.TestCase):
         self.assertIn("BASE=$(git rev-parse HEAD)", lead)
         self.assertIn("git diff <base>...<integrated>", lead)
         self.assertIn("git worktree remove --force", lead)
+
+    def test_claude_and_agy_agents_have_filename_parity(self):
+        claude_agents = {p.name for p in (ROOT / "agents").glob("*.md")}
+        agy_agents_dir = ROOT / "agy-plugin" / "agents"
+        agy_agents = {p.name for p in agy_agents_dir.glob("*.md")}
+
+        self.assertTrue(claude_agents, "Expected at least one agent in agents/")
+        self.assertEqual(
+            claude_agents,
+            agy_agents,
+            "agents/ and agy-plugin/agents/ must contain the exact same *.md filenames",
+        )
+
+        for path in sorted(agy_agents_dir.glob("*.md")):
+            with self.subTest(agent=path.name):
+                meta, body = _extract_frontmatter(path.read_text(encoding="utf-8"))
+                self.assertTrue(meta, f"{path.name} is missing YAML frontmatter")
+                self.assertEqual(meta.get("name"), path.stem)
+                self.assertTrue(meta.get("description"), f"{path.name} needs a description")
+                self.assertTrue(meta.get("tools"), f"{path.name} needs a tools list")
+                self.assertTrue(body, f"{path.name} needs non-empty instructions body")
+                if path.name == "team-lead.md":
+                    self.assertEqual(meta.get("subagent"), "false")
+                    self.assertEqual(meta.get("mainAgent"), "true")
+                else:
+                    self.assertEqual(meta.get("subagent"), "true")
+                    self.assertEqual(meta.get("mainAgent"), "false")
+
+    def test_agy_plugin_manifests_are_valid(self):
+        plugin_dir = ROOT / "agy-plugin"
+
+        plugin_json_path = plugin_dir / "plugin.json"
+        self.assertTrue(plugin_json_path.is_file(), "agy-plugin/plugin.json must exist")
+        plugin_meta = json.loads(plugin_json_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(plugin_meta, dict)
+        for field in ("name", "displayName", "version", "description"):
+            with self.subTest(manifest="plugin.json", field=field):
+                self.assertIsInstance(plugin_meta.get(field), str)
+                self.assertTrue(plugin_meta[field].strip())
+
+        hooks_json_path = plugin_dir / "hooks.json"
+        self.assertTrue(hooks_json_path.is_file(), "agy-plugin/hooks.json must exist")
+        hooks_cfg = json.loads(hooks_json_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(hooks_cfg, dict)
+        self.assertTrue(hooks_cfg, "agy-plugin/hooks.json must define at least one hook")
+        for hook_name, events in hooks_cfg.items():
+            with self.subTest(manifest="hooks.json", hook=hook_name):
+                self.assertIsInstance(events, dict)
+                self.assertTrue(events)
+                self.assertTrue(_iter_hook_commands(events), f"{hook_name} has no command entries")
+
+        rules_path = plugin_dir / "rules" / "AGENTS.md"
+        self.assertTrue(rules_path.is_file(), "agy-plugin/rules/AGENTS.md must exist")
+        rules_meta, rules_body = _extract_frontmatter(rules_path.read_text(encoding="utf-8"))
+        self.assertTrue(rules_meta.get("trigger"), "agy-plugin/rules/AGENTS.md needs trigger frontmatter")
+        self.assertTrue(rules_body, "agy-plugin/rules/AGENTS.md must have non-empty markdown content")
+
+        mcp_config_path = plugin_dir / "mcp_config.json"
+        if mcp_config_path.exists():
+            mcp_cfg = json.loads(mcp_config_path.read_text(encoding="utf-8"))
+            self.assertIsInstance(mcp_cfg, dict)
+
+    def test_every_configured_hook_script_exists(self):
+        script_re = re.compile(r"[^\s\"']+\.(?:py|sh)\b")
+
+        # Claude runtime: settings/settings-snippet.json
+        claude_settings = json.loads((ROOT / "settings" / "settings-snippet.json").read_text(encoding="utf-8"))
+        claude_commands = _iter_hook_commands(claude_settings.get("hooks", {}))
+        self.assertTrue(claude_commands, "settings/settings-snippet.json must configure hooks")
+        claude_scripts_checked = 0
+        for cmd in claude_commands:
+            matches = script_re.findall(cmd)
+            self.assertTrue(matches, f"Expected a .py/.sh script reference in Claude hook command: {cmd}")
+            for raw_ref in matches:
+                claude_scripts_checked += 1
+                with self.subTest(runtime="claude", ref=raw_ref):
+                    if "/hooks/team/" in raw_ref:
+                        rel = raw_ref.split("/hooks/team/", 1)[1]
+                        candidate = ROOT / "hooks" / rel
+                    elif "/tools/development-department/" in raw_ref:
+                        rel = raw_ref.split("/tools/development-department/", 1)[1]
+                        candidate = ROOT / "tools" / rel
+                    else:
+                        candidate = ROOT / raw_ref.lstrip("./")
+                    self.assertTrue(candidate.is_file(), f"Missing Claude hook script: {candidate}")
+        self.assertGreater(claude_scripts_checked, 0)
+
+        # Gemini/Antigravity runtime: agy-plugin/hooks.json
+        agy_hooks = json.loads((ROOT / "agy-plugin" / "hooks.json").read_text(encoding="utf-8"))
+        agy_commands = _iter_hook_commands(agy_hooks)
+        self.assertTrue(agy_commands, "agy-plugin/hooks.json must configure hooks")
+        agy_scripts_checked = 0
+        for cmd in agy_commands:
+            matches = script_re.findall(cmd)
+            self.assertTrue(matches, f"Expected a .py/.sh script reference in Agy hook command: {cmd}")
+            for raw_ref in matches:
+                agy_scripts_checked += 1
+                rel = raw_ref.lstrip("./")
+                with self.subTest(runtime="agy", ref=raw_ref):
+                    plugin_candidate = ROOT / "agy-plugin" / rel
+                    shared_candidate = ROOT / rel
+                    self.assertTrue(
+                        plugin_candidate.is_file() or shared_candidate.is_file(),
+                        f"Missing Agy hook script: expected {plugin_candidate} or {shared_candidate}",
+                    )
+        self.assertGreater(agy_scripts_checked, 0)
+
+    def test_installers_reference_existing_files_and_hooks(self):
+        for installer_name in ("install.sh", "install-agy.sh"):
+            installer_path = ROOT / installer_name
+            self.assertTrue(installer_path.is_file(), f"{installer_name} must exist")
+            refs = _extract_installer_here_paths(installer_path.read_text(encoding="utf-8"))
+            self.assertTrue(refs, f"Expected $HERE source path references in {installer_name}")
+            for rel in refs:
+                with self.subTest(installer=installer_name, source=rel):
+                    if any(ch in rel for ch in ("*", "?", "[")):
+                        matches = list(ROOT.glob(rel))
+                        self.assertTrue(matches, f"{installer_name} glob matched nothing: {rel}")
+                    else:
+                        target = ROOT / rel
+                        self.assertTrue(target.exists(), f"{installer_name} references missing path: {rel}")
+
+    def test_sandbox_dockerfile_copy_sources_exist(self):
+        compose_text = (ROOT / "sandbox" / "docker-compose.yml").read_text(encoding="utf-8")
+        context_match = re.search(r"^\s*context:\s*(\S+)\s*$", compose_text, re.MULTILINE)
+        self.assertIsNotNone(context_match, "sandbox/docker-compose.yml must declare build context")
+        build_context = (ROOT / "sandbox" / context_match.group(1)).resolve()
+        self.assertEqual(build_context, ROOT)
+
+        dockerfile_text = (ROOT / "sandbox" / "Dockerfile").read_text(encoding="utf-8")
+        copy_sources: list[str] = []
+        for raw_line in dockerfile_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if not re.match(r"^COPY\s+", line, re.IGNORECASE):
+                continue
+            rest = re.sub(r"^COPY\s+", "", line, count=1, flags=re.IGNORECASE).strip()
+            tokens = shlex.split(rest)
+            skip_stage_copy = False
+            positional: list[str] = []
+            for tok in tokens:
+                if tok.startswith("--from="):
+                    skip_stage_copy = True
+                    break
+                if tok.startswith("--"):
+                    continue
+                positional.append(tok)
+            if skip_stage_copy:
+                continue
+            self.assertGreaterEqual(len(positional), 2, f"Malformed COPY directive: {line}")
+            copy_sources.extend(positional[:-1])
+
+        self.assertTrue(copy_sources, "Expected at least one COPY directive in sandbox/Dockerfile")
+        for src in copy_sources:
+            with self.subTest(copy_source=src):
+                if any(ch in src for ch in ("*", "?", "[")):
+                    matches = list(build_context.glob(src))
+                    self.assertTrue(matches, f"Dockerfile COPY glob matched nothing: {src}")
+                else:
+                    self.assertTrue(
+                        (build_context / src).exists(),
+                        f"Dockerfile COPY source does not exist in build context: {src}",
+                    )
 
     @staticmethod
     def _frontmatter_value(path: Path, key: str) -> str | None:

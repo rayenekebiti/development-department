@@ -1,4 +1,3 @@
-import copy
 import json
 import unittest
 
@@ -127,7 +126,7 @@ class JsonTests(unittest.TestCase):
 
 class TokenSchemaTests(unittest.TestCase):
     def test_token_boundaries_and_canonical_names(self):
-        record = synthetic_usage()
+        synthetic_usage()
         for key in ("fresh_input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
             for value in (0, MAX_TOKEN_COUNT):
                 changed = synthetic_usage()
