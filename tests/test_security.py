@@ -41,8 +41,12 @@ BANNED_QUALIFIED_CALLS: frozenset[tuple[str, str]] = frozenset(
     {
         ("builtins", "eval"),
         ("builtins", "exec"),
+        ("pickle", "load"),
         ("pickle", "loads"),
+        ("os", "popen"),
         ("os", "system"),
+        ("subprocess", "getoutput"),
+        ("subprocess", "getstatusoutput"),
     }
 )
 SUBPROCESS_CALL_NAMES: frozenset[str] = frozenset(
@@ -185,17 +189,21 @@ class TestStaticSecurityScans(unittest.TestCase):
             source = path.read_text(encoding="utf-8")
             violations.extend(scan_ast_source(source, filename=rel))
 
-        self.assertEqual(violations, [], f"Security AST violations found:\n" + "\n".join(violations))
+        self.assertEqual(violations, [], "Security AST violations found:\n" + "\n".join(violations))
 
     def test_ast_scanner_catches_synthetic_violations_and_allows_safe_code(self) -> None:
         unsafe_snippets = [
             "eval('1 + 1')",
             "exec('x = 1')",
             "import builtins\nbuiltins.eval('1')",
+            "import pickle\npickle.load(f)",
             "import pickle\npickle.loads(b'data')",
             "from pickle import loads\nloads(b'data')",
+            "import os\nos.popen('id')",
             "import os\nos.system('id')",
             "from os import system\nsystem('id')",
+            "import subprocess\nsubprocess.getoutput('id')",
+            "import subprocess\nsubprocess.getstatusoutput('id')",
             "import subprocess\nsubprocess.run('id', shell=True)",
             "from subprocess import Popen\nPopen('id', shell=True)",
             "import subprocess as sp\nsp.check_output('id', shell=1)",
@@ -617,7 +625,7 @@ class TestCommandGuardAdversarial(unittest.TestCase):
                 "git diff --out=/tmp/x",
                 "git push origin main",
                 f"python3 -I $HOME/.claude/hooks/team/verification.py finalize --cwd {fixture}/../../etc",
-                f"python3 -I $HOME/.claude/hooks/team/verification.py finalize --c=/etc",
+                "python3 -I $HOME/.claude/hooks/team/verification.py finalize --c=/etc",
                 f"python3 -I $HOME/.claude/hooks/team/verification.py finalize --cw={tmp}",
             ]
             for cmd in payloads:
