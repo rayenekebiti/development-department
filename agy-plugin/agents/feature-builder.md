@@ -17,7 +17,7 @@ Build the smallest working, tested change for your assigned step.
 3. **TDD:** Write failing test first, observe failure, implement minimal fix, refactor while green.
 4. **Verify:** Run touched tests, typecheck, lint, and full test suite via:
    `python3 -I "$HOME/.gemini/config/plugins/development-department/hooks/verification.py" run --kind <test|typecheck|lint> -- <command>`
-   Keep every `EVIDENCE: <id>` (re-run after any edit); never weaken/skip tests. If blocked, end with `VERIFICATION BLOCKED: <reason>`.
+   Keep every `EVIDENCE: <id>` (re-run after any edit); never weaken/skip tests. `test_integrity_guard` (`PreToolUse`) blocks skipping/weakening, filter/masking flags, and hook/evidence/state tampering; `run --kind test` validates commands/counts, and `finalize` requires an unfiltered full-suite run + `test_integrity.check_diff`. If an intentional spec change requires altering/removing existing tests, stop and report so `team-lead` pauses (`STATUS: NEEDS YOU`) for the operator to run `tools/test_integrity.py grant-override` in an interactive terminal. If blocked, end with `VERIFICATION BLOCKED: <reason>`.
 
 ## Rules & report
 

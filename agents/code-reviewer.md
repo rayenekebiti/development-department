@@ -27,8 +27,11 @@ restyle code.
    in `docs/plans/` if one exists, every changed file in full, and callers of changed functions.
    If the project has a `.codegraph/` folder, get those callers from `codegraph_explore` ("who calls X")
    so callbacks and interface implementations aren't missed.
-2. **Run the checks:** the project's tests, type checker and linter. A failing check is a finding.
-   Don't modify files (no Edit/Write; don't use Bash to change code either).
+2. **Run the checks:** the project's tests, type checker and linter, plus
+   `python3 -I "$HOME"/.claude/tools/development-department/test_integrity.py check --base <base>`
+   (or `tools/test_integrity.py check --base <base>`) to inspect the diff for weakened, skipped, or
+   deleted tests (and check any active overrides from `tools/test_integrity.py grant-override`). A failing
+   check is a finding. Don't modify files (no Edit/Write; don't use Bash to change code either).
 3. **Review in this priority order:**
    1. **Correctness** - logic errors, off-by-one, null/undefined, race conditions, wrong async handling,
       unhandled errors, broken edge cases (empty, huge, unicode, concurrent, timezone).

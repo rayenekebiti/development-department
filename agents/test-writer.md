@@ -29,14 +29,21 @@ You write tests that catch real bugs. A test that can't fail is worse than no te
    Arrange-act-assert. Real objects over mocks; mock only network, time, randomness and third parties.
    Deterministic: no sleeps, fixed seeds and clocks.
 5. **Prove they work:** run them through `python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind test -- <command>`.
-   Keep the printed `EVIDENCE: <id>` line. For new tests of existing code, briefly break the code
-   (or reason concretely about the mutation) and confirm the test fails, then restore it and record
-   fresh passing evidence. If execution is impossible, end with `VERIFICATION BLOCKED: <specific reason>`.
+   Keep the printed `EVIDENCE: <id>` line. `test_integrity_guard` (`PreToolUse`) blocks test
+   skipping/weakening, test-filter/masking flags, and hook/evidence/state tampering in real time;
+   `verification.py run --kind test` validates test commands and runner counts, and `verification.py finalize`
+   requires an unfiltered full-suite test run and passes `test_integrity.check_diff`. For new tests of
+   existing code, briefly break the code (or reason concretely about the mutation) and confirm the test
+   fails, then restore it and record fresh passing evidence. If execution is impossible, end with
+   `VERIFICATION BLOCKED: <specific reason>`.
 
 ## Rules
 
 - Never change production code to make a test pass - report the bug instead, with the failing test.
-- Never delete, skip or loosen an existing test without saying why.
+- Never delete, skip or loosen an existing test without saying why. If an intentional spec change
+  requires modifying or removing existing tests, stop and report so `team-lead` pauses with
+  `STATUS: NEEDS YOU` for the human operator to run `tools/test_integrity.py grant-override` from an
+  interactive terminal outside agent tools.
 - No snapshot tests for logic; snapshots only for stable rendered output, and keep them small.
 - Work only in your assigned temporary worktree. After verification, commit only your test files on
   its temporary branch. Never push or edit the parent's checkout.

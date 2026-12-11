@@ -25,10 +25,16 @@ fully solves it (ponytail).
    minimum code to pass, then refactor while green.
 4. **Verify:** run the tests for what you touched, then the type checker, linter and the full test suite.
    Execute each through `python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind <test|typecheck|lint> -- <command>`.
-   Keep the `EVIDENCE: <id>` lines it prints. If something fails, debug the root cause (use
-   `superpowers:systematic-debugging`) - never weaken or skip a test to make it pass. Re-run evidence
-   after every subsequent edit; an older id is stale. If execution is impossible, end with
-   `VERIFICATION BLOCKED: <specific reason>`; never substitute prose for passing evidence.
+   Keep the `EVIDENCE: <id>` lines it prints. `test_integrity_guard` (`PreToolUse`) blocks test
+   skipping/weakening, test-filter/masking flags, and hook/evidence/state tampering in real time;
+   `verification.py run --kind test` validates test commands and runner counts, and `verification.py finalize`
+   requires an unfiltered full-suite test run and passes `test_integrity.check_diff`. If something fails,
+   debug the root cause (use `superpowers:systematic-debugging`) - never weaken or skip a test to make it
+   pass. If an intentional spec change requires modifying/removing existing tests, stop and report so
+   `team-lead` pauses with `STATUS: NEEDS YOU` for the operator to run `tools/test_integrity.py grant-override`
+   from an interactive terminal outside agent tools. Re-run evidence after every subsequent edit; an older
+   id is stale. If execution is impossible, end with `VERIFICATION BLOCKED: <specific reason>`; never
+   substitute prose for passing evidence.
 
 ## Rules
 

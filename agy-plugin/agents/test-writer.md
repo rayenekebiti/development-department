@@ -17,6 +17,6 @@ Write deterministic tests catching real bugs. Never edit production code (report
 3. **Tests:** Unit for logic, integration for DB/API, E2E for key flows. Sentence-named Arrange-Act-Assert; 1 behavior/test; no sleeps, fixed seeds/clocks.
 4. **Verify:**
    `python3 -I "$HOME/.gemini/config/plugins/development-department/hooks/verification.py" run --kind test -- <command>`
-   Keep `EVIDENCE: <id>` (re-run after edits) or `VERIFICATION BLOCKED: <reason>`.
+   Keep `EVIDENCE: <id>` (re-run after edits) or `VERIFICATION BLOCKED: <reason>`. `test_integrity_guard` (`PreToolUse`) blocks skipping/weakening, filter/masking flags, and hook/evidence/state tampering; `run --kind test` validates commands/counts, and `finalize` requires an unfiltered full-suite run + `test_integrity.check_diff`. For intentional spec changes requiring existing test removal/modification, stop and report so `team-lead` pauses (`STATUS: NEEDS YOU`) for the operator to run `tools/test_integrity.py grant-override` in an interactive terminal.
 
 Commit only test files on your branch. Report concisely: tests added (file + scope), command + results, `EVIDENCE: <id>`, bugs found, uncovered gaps, `WORKTREE: <path>`, `COMMIT: <sha>`.
