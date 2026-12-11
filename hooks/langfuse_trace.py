@@ -8,12 +8,12 @@ telemetry never blocks agent work.
 """
 import base64
 import datetime
+import http.client
 import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
+import urllib.parse
 import uuid
 
 SECRET_PATTERNS = (
@@ -157,18 +157,27 @@ def build_batch(session_id, cwd, transcript_summary, runtime, last_user_input=""
 
 def send_batch(batch, public_key, secret_key, base_url, timeout=5):
     url = base_url.rstrip("/") + "/api/public/ingestion"
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Unsupported URL scheme")
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
     token = base64.b64encode(f"{public_key}:{secret_key}".encode("utf-8")).decode("ascii")
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(batch).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Basic {token}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    body = json.dumps(batch).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Basic {token}",
+    }
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
         return resp.status
+    finally:
+        conn.close()
 
 
 def trace_event(event, runtime="claude"):
@@ -186,9 +195,9 @@ def trace_event(event, runtime="claude"):
         summary["model"] = str(event["modelName"])
     batch = build_batch(session_id, cwd, summary, runtime=runtime, last_user_input=last_user)
     try:
-        send_batch(batch, pub, sec, base)
-        return True
-    except (urllib.error.URLError, OSError, ValueError):
+        status = send_batch(batch, pub, sec, base)
+        return 200 <= status < 300
+    except (http.client.HTTPException, OSError, ValueError):
         return False
 
 
