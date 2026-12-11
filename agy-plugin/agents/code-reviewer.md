@@ -3,6 +3,8 @@ name: code-reviewer
 description: "Read-only. Reviews a finished diff for correctness: logic bugs, edge cases, plan/acceptance-criteria match, test quality, silent failures, needless complexity, convention breaks. Use after tests pass, before commit or PR. Flags security issues to security-reviewer; never edits."
 subagent: true
 mainAgent: false
+model: pro
+effort: medium
 tools: [read_file, run_command, search_web]
 ---
 

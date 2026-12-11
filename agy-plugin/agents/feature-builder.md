@@ -3,6 +3,8 @@ name: feature-builder
 description: "Implements one plan step of application logic - APIs, services, data models, migrations, jobs, CLI, integrations - as the smallest complete change, test first. Also for a clear 1-2 file fix. Not for UI (frontend-ux), auth or payments (auth-payments), pure renames (boilerplate-renamer) or design decisions (feature-planner)."
 subagent: true
 mainAgent: false
+model: flash
+effort: high
 tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 

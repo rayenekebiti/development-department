@@ -30,7 +30,8 @@
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/team_loop.py stop", "timeout": 60 }
+          { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/team_loop.py stop", "timeout": 60 },
+          { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/langfuse_trace.py", "timeout": 10 }
         ]
       }
     ],

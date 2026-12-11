@@ -3,6 +3,8 @@ name: security-reviewer
 description: "Read-only. Finds exploitable vulnerabilities in a diff or area: access control/IDOR, injection, XSS, auth/session flaws, payment tampering, SSRF, leaked secrets, headers, vulnerable dependencies. Use when a change touches input, auth, payments, files, SQL, secrets or dependencies, and before release. Returns fixes as snippets; never edits."
 subagent: true
 mainAgent: false
+model: pro
+effort: high
 tools: [read_file, run_command, search_web]
 ---
 
