@@ -3,25 +3,114 @@ name: verify
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  lint-and-contract:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Check shell syntax
-        run: bash -n install.sh sandbox/run.sh sandbox/entrypoint.sh sandbox/snapshot.sh
-      - name: Compile Python
-        run: python3 -m compileall -q hooks improve tests optimize observer tools
-      - name: Test hooks and verification
-        run: python3 -m unittest discover -s tests -v
-      - name: Test prompt improvement
-        run: python3 -m unittest discover -s improve -v
-      - name: Test offline optimizer
-        run: python3 -m unittest discover -s optimize/tests -t . -v
-      - name: Test observer discovery
-        run: python3 -m unittest discover -s observer/discovery/tests -v
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python3 -m pip install --disable-pip-version-check ruff
+      - name: Ensure shellcheck is available
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
+      - name: Run lint and dual-runtime repository contract tests
+        run: python3 -B tools/dev_check.py --stage lint --stage contract --strict-tools
+
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit test suites
+        run: python3 -B tools/dev_check.py --stage unit
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run dual-runtime integration tests
+        run: python3 -B tools/dev_check.py --stage integration
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run security test suite
+        run: python3 -B tools/dev_check.py --stage security
+      - name: Install bandit
+        run: python3 -m pip install --disable-pip-version-check bandit
+      - name: Run bandit static security analysis
+        run: bandit -r hooks agy-plugin/hooks tools improve optimize observer -x "*/tests/*,*/test_*.py" -ll -ii
+
+  performance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DD_PERF_MULTIPLIER: "2.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run performance and latency budget tests
+        run: python3 -B tools/dev_check.py --stage perf
+
+  ci-gate:
+    name: ci-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - lint-and-contract
+      - unit
+      - integration
+      - security
+      - performance
+    if: always()
+    steps:
+      - name: Verify all CI jobs succeeded
+        env:
+          LINT_AND_CONTRACT: ${{ needs.lint-and-contract.result }}
+          UNIT: ${{ needs.unit.result }}
+          INTEGRATION: ${{ needs.integration.result }}
+          SECURITY: ${{ needs.security.result }}
+          PERFORMANCE: ${{ needs.performance.result }}
+        run: |
+          failed=0
+          for job in LINT_AND_CONTRACT UNIT INTEGRATION SECURITY PERFORMANCE; do
+            result="${!job}"
+            echo "${job}: ${result}"
+            if [ "${result}" != "success" ]; then
+              failed=1
+            fi
+          done
+          if [ "${failed}" -ne 0 ]; then
+            echo "::error::One or more required CI jobs did not succeed."
+            exit 1
+          fi
