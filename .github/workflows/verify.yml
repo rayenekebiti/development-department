@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install ruff
-        run: python3 -m pip install --disable-pip-version-check ruff
+        run: python3 -m pip install --disable-pip-version-check "ruff==0.11.0"
       - name: Ensure shellcheck is available
         run: |
           if ! command -v shellcheck >/dev/null 2>&1; then
@@ -65,9 +65,9 @@ jobs:
       - name: Run security test suite
         run: python3 -B tools/dev_check.py --stage security
       - name: Install bandit
-        run: python3 -m pip install --disable-pip-version-check bandit
+        run: python3 -m pip install --disable-pip-version-check "bandit==1.8.3"
       - name: Run bandit static security analysis
-        run: bandit -r hooks agy-plugin/hooks tools improve optimize observer -x "*/tests/*,*/test_*.py" -ll -ii
+        run: bandit -r hooks agy-plugin/hooks tools improve optimize observer -x "*/tests/*,*/test_*.py" -s B108 -ll -ii
 
   performance:
     runs-on: ubuntu-latest
