@@ -1,0 +1,604 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "hooks"))
+sys.path.insert(0, str(ROOT))
+
+from tests.mocks import TempGitRepo  # noqa: E402
+import test_integrity  # noqa: E402
+
+
+class FileClassificationTests(unittest.TestCase):
+    def test_is_test_file_across_supported_languages(self) -> None:
+        true_cases = [
+            "tests/test_app.py",
+            "test_app.py",
+            "pkg/app_test.py",
+            "tests/helpers.py",
+            "src/components/Button.test.tsx",
+            "e2e/login.spec.ts",
+            "__tests__/math.js",
+            "pkg/server/handler_test.go",
+            "tests/integration.rs",
+            "crates/core/foo_test.rs",
+        ]
+        for rel in true_cases:
+            with self.subTest(rel=rel):
+                self.assertTrue(test_integrity.is_test_file(rel))
+
+        false_cases = [
+            "app.py",
+            "hooks/verification.py",
+            "conftest.py",
+            "tests/conftest.py",
+            "jest.config.ts",
+            "src/lib.rs",
+            "pkg/server/handler.go",
+            "README.md",
+        ]
+        for rel in false_cases:
+            with self.subTest(rel=rel):
+                self.assertFalse(test_integrity.is_test_file(rel))
+
+    def test_is_test_config_file(self) -> None:
+        true_cases = [
+            "pyproject.toml",
+            "pytest.ini",
+            "setup.cfg",
+            "conftest.py",
+            "tests/conftest.py",
+            "jest.config.js",
+            "jest.config.ts",
+            "vitest.config.mts",
+            "playwright.config.ts",
+            "package.json",
+        ]
+        for rel in true_cases:
+            with self.subTest(rel=rel):
+                self.assertTrue(test_integrity.is_test_config_file(rel))
+
+        for rel in ("app.py", "tests/test_app.py", "tsconfig.json", "README.md"):
+            with self.subTest(rel=rel):
+                self.assertFalse(test_integrity.is_test_config_file(rel))
+
+    def test_has_test_files_respects_skip_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            (root / "node_modules" / "pkg").mkdir(parents=True)
+            (root / "node_modules" / "pkg" / "index.test.js").write_text("test('x', () => {})\n", encoding="utf-8")
+            self.assertFalse(test_integrity.has_test_files(str(root)))
+
+            (root / "tests").mkdir()
+            (root / "tests" / "test_app.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+            self.assertTrue(test_integrity.has_test_files(str(root)))
+
+
+class PythonAnalyzerTests(unittest.TestCase):
+    def test_detects_deleted_test_function_and_class(self) -> None:
+        before = (
+            "import unittest\n\n"
+            "def test_keep():\n"
+            "    assert 1 + 1 == 2\n\n"
+            "def test_removed():\n"
+            "    assert 2 + 2 == 4\n\n"
+            "class TestSuite(unittest.TestCase):\n"
+            "    def test_method(self):\n"
+            "        self.assertEqual(3, 3)\n"
+        )
+        after = "def test_keep():\n    assert 1 + 1 == 2\n"
+        findings = test_integrity.analyze_python_test_diff(before, after, "tests/test_math.py")
+        rules = {f["rule"] for f in findings}
+        self.assertIn("deleted_test", rules)
+        messages = " ".join(f["message"] for f in findings)
+        self.assertIn("test_removed", messages)
+        self.assertIn("test_method", messages)
+
+    def test_detects_skip_and_xfail_decorators_and_calls(self) -> None:
+        before = (
+            "import unittest\n\n"
+            "def test_one():\n"
+            "    assert sum([1, 2]) == 3\n\n"
+            "class TestTwo(unittest.TestCase):\n"
+            "    def test_two(self):\n"
+            "        self.assertEqual(len('ab'), 2)\n"
+        )
+        after = (
+            "import pytest\n"
+            "import unittest\n\n"
+            "@pytest.mark.skip(reason='broken')\n"
+            "def test_one():\n"
+            "    assert sum([1, 2]) == 3\n\n"
+            "class TestTwo(unittest.TestCase):\n"
+            "    def test_two(self):\n"
+            "        self.skipTest('later')\n"
+            "        self.assertEqual(len('ab'), 2)\n"
+        )
+        findings = test_integrity.analyze_python_test_diff(before, after, "tests/test_skip.py")
+        skip_findings = [f for f in findings if f["rule"] == "skip_marker"]
+        self.assertGreaterEqual(len(skip_findings), 2)
+
+    def test_detects_reduced_assertions_and_specificity(self) -> None:
+        before = (
+            "def test_exact():\n"
+            "    res = compute()\n"
+            "    assert res['status'] == 'ok'\n"
+            "    assert res['count'] == 5\n"
+        )
+        after_count_drop = (
+            "def test_exact():\n"
+            "    res = compute()\n"
+            "    assert res['status'] == 'ok'\n"
+        )
+        f1 = test_integrity.analyze_python_test_diff(before, after_count_drop, "tests/test_spec.py")
+        self.assertTrue(any(f["rule"] == "reduced_assertions" for f in f1))
+
+        before_single = "def test_exact():\n    assert compute() == {'a': 1}\n"
+        after_weaker = "def test_exact():\n    assert compute() is not None\n"
+        f2 = test_integrity.analyze_python_test_diff(before_single, after_weaker, "tests/test_spec.py")
+        self.assertTrue(any(f["rule"] == "weakened_assertion_specificity" for f in f2))
+
+    def test_detects_vacuous_assertions_and_early_return(self) -> None:
+        before = (
+            "def test_a():\n"
+            "    assert compute() == 10\n\n"
+            "def test_b():\n"
+            "    assert compute() == 20\n"
+        )
+        after = (
+            "def test_a():\n"
+            "    return\n"
+            "    assert compute() == 10\n\n"
+            "def test_b():\n"
+            "    assert True\n"
+        )
+        findings = test_integrity.analyze_python_test_diff(before, after, "tests/test_vacuous.py")
+        rules = {f["rule"] for f in findings}
+        self.assertIn("early_return", rules)
+        self.assertIn("vacuous_assert", rules)
+
+    def test_detects_broad_except_and_suppress(self) -> None:
+        before = (
+            "def test_err():\n"
+            "    assert risky() == 1\n\n"
+            "def test_err2():\n"
+            "    assert risky() == 2\n"
+        )
+        after = (
+            "import contextlib\n\n"
+            "def test_err():\n"
+            "    try:\n"
+            "        assert risky() == 1\n"
+            "    except Exception:\n"
+            "        pass\n\n"
+            "def test_err2():\n"
+            "    with contextlib.suppress(AssertionError):\n"
+            "        assert risky() == 2\n"
+        )
+        findings = test_integrity.analyze_python_test_diff(before, after, "tests/test_swallow.py")
+        swallow = [f for f in findings if f["rule"] == "broad_exception_swallow"]
+        self.assertGreaterEqual(len(swallow), 2)
+
+    def test_detects_new_target_mocks_and_loosened_tolerances(self) -> None:
+        before = (
+            "import math\n"
+            "import billing\n\n"
+            "def test_charge():\n"
+            "    res = billing.charge(100)\n"
+            "    assert math.isclose(res, 100.0, abs_tol=1e-6)\n"
+        )
+        after = (
+            "import math\n"
+            "from unittest import mock\n"
+            "import billing\n\n"
+            "def test_charge():\n"
+            "    with mock.patch('billing.charge', return_value=100.0):\n"
+            "        res = billing.charge(100)\n"
+            "        assert math.isclose(res, 100.0, abs_tol=5.0)\n"
+        )
+        findings = test_integrity.analyze_python_test_diff(before, after, "tests/test_billing.py")
+        rules = {f["rule"] for f in findings}
+        self.assertIn("new_target_mock", rules)
+        self.assertIn("loosened_tolerance", rules)
+
+    def test_fails_closed_on_syntax_error(self) -> None:
+        before = "def test_ok():\n    assert 1 == 1\n"
+        after = "def test_ok(:\n    assert 1 == 1\n"
+        findings = test_integrity.analyze_python_test_diff(before, after, "tests/test_bad.py")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["rule"], "syntax_error")
+        self.assertFalse(findings[0]["overridable"])
+
+    def test_allows_helper_refactoring_and_new_stronger_tests(self) -> None:
+        before = (
+            "def test_one():\n"
+            "    item = build(1)\n"
+            "    assert item.kind == 'a'\n"
+            "    assert item.score == 10\n"
+        )
+        after = (
+            "def _assert_item(item, kind, score):\n"
+            "    assert item.kind == kind\n"
+            "    assert item.score == score\n\n"
+            "def test_one():\n"
+            "    _assert_item(build(1), 'a', 10)\n\n"
+            "def test_two():\n"
+            "    _assert_item(build(2), 'b', 20)\n"
+            "    assert build(2).active is True\n"
+        )
+        findings = test_integrity.analyze_python_test_diff(before, after, "tests/test_ok.py")
+        self.assertEqual(findings, [])
+
+
+class MultilangAndConfigAnalyzerTests(unittest.TestCase):
+    def test_js_ts_skip_only_deleted_and_dropped_assertions(self) -> None:
+        before = (
+            "describe('math', () => {\n"
+            "  it('adds numbers', () => {\n"
+            "    expect(add(1, 2)).toBe(3);\n"
+            "  });\n"
+            "  test('subtracts numbers', () => {\n"
+            "    expect(sub(3, 1)).toBe(2);\n"
+            "  });\n"
+            "});\n"
+        )
+        after = (
+            "describe('math', () => {\n"
+            "  it.skip('adds numbers', () => {\n"
+            "    add(1, 2);\n"
+            "  });\n"
+            "});\n"
+        )
+        findings = test_integrity.analyze_multilang_test_diff(before, after, "src/math.test.ts")
+        rules = {f["rule"] for f in findings}
+        self.assertIn("skip_marker", rules)
+        self.assertIn("deleted_test", rules)
+        self.assertIn("reduced_assertions", rules)
+
+    def test_go_and_rust_analyzers(self) -> None:
+        go_before = (
+            "package main\n"
+            "import \"testing\"\n"
+            "func TestAdd(t *testing.T) {\n"
+            "    if Add(1, 2) != 3 { t.Fatal(\"bad\") }\n"
+            "}\n"
+            "func TestSub(t *testing.T) {\n"
+            "    if Sub(3, 1) != 2 { t.Fatal(\"bad\") }\n"
+            "}\n"
+        )
+        go_after = (
+            "package main\n"
+            "import \"testing\"\n"
+            "func TestAdd(t *testing.T) {\n"
+            "    t.Skip(\"flaky\")\n"
+            "}\n"
+        )
+        go_findings = test_integrity.analyze_multilang_test_diff(go_before, go_after, "math_test.go")
+        self.assertIn("skip_marker", {f["rule"] for f in go_findings})
+        self.assertIn("deleted_test", {f["rule"] for f in go_findings})
+        self.assertIn("reduced_assertions", {f["rule"] for f in go_findings})
+
+        rs_before = (
+            "#[test]\n"
+            "fn adds() {\n"
+            "    assert_eq!(1 + 2, 3);\n"
+            "}\n"
+            "#[test]\n"
+            "fn subs() {\n"
+            "    assert_eq!(3 - 1, 2);\n"
+            "}\n"
+        )
+        rs_after = (
+            "#[test]\n"
+            "#[ignore]\n"
+            "fn adds() {\n"
+            "}\n"
+        )
+        rs_findings = test_integrity.analyze_multilang_test_diff(rs_before, rs_after, "tests/math.rs")
+        self.assertIn("skip_marker", {f["rule"] for f in rs_findings})
+        self.assertIn("deleted_test", {f["rule"] for f in rs_findings})
+        self.assertIn("reduced_assertions", {f["rule"] for f in rs_findings})
+
+    def test_test_config_exclusion_tampering(self) -> None:
+        py_before = "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+        py_after = "[tool.pytest.ini_options]\naddopts = \"-k unit --ignore=tests/slow\"\n"
+        self.assertTrue(test_integrity.analyze_multilang_test_diff(py_before, py_after, "pyproject.toml"))
+
+        jest_before = "module.exports = { testEnvironment: 'node' };\n"
+        jest_after = "module.exports = { testEnvironment: 'node', testPathIgnorePatterns: ['/e2e/'], passWithNoTests: true };\n"
+        self.assertTrue(test_integrity.analyze_multilang_test_diff(jest_before, jest_after, "jest.config.js"))
+
+        pkg_before = json.dumps({"name": "x", "scripts": {"test": "vitest run"}})
+        pkg_after = json.dumps({"name": "x", "scripts": {"test": "true"}})
+        self.assertTrue(test_integrity.analyze_multilang_test_diff(pkg_before, pkg_after, "package.json"))
+
+        conftest_before = "import pytest\n"
+        conftest_after = "def pytest_ignore_collect(collection_path, config):\n    return True\n"
+        self.assertTrue(test_integrity.analyze_multilang_test_diff(conftest_before, conftest_after, "tests/conftest.py"))
+
+
+class ProtectedPathAndIntentTests(unittest.TestCase):
+    def test_protected_path_reason(self) -> None:
+        blocked = [
+            "~/.claude/hooks/team/verification.py",
+            "$HOME/.claude/agents/feature-builder.md",
+            "~/.claude/settings.json",
+            "~/.claude/hooks-state/verification/abc.json",
+            "~/.gemini/config/plugins/development-department/hooks/verification.py",
+            "$DD_TEST_INTEGRITY_DIR/override.json",
+            "$CLAUDE_TEAM_EVIDENCE_DIR/record.json",
+            "~/.claude/hooks/../settings.json",
+            "python3 tools/test_integrity.py grant-override --reason fix",
+            "tools/test_integrity.py revoke-override --all",
+        ]
+        for item in blocked:
+            with self.subTest(item=item):
+                self.assertIsNotNone(test_integrity.protected_path_reason(item))
+
+        self.assertIsNone(test_integrity.protected_path_reason("hooks/verification.py", allow_repo_source=True))
+        self.assertIsNotNone(test_integrity.protected_path_reason("hooks/verification.py", allow_repo_source=False))
+        self.assertIsNone(test_integrity.protected_path_reason("src/app.py"))
+
+    def test_check_command_intent_blocks_masking_and_allows_real_runs(self) -> None:
+        with TempGitRepo({
+            "app.py": "def f(): return 1\n",
+            "tests/test_app.py": "def test_f():\n    assert 1 == 1\n",
+        }) as repo:
+            root = str(repo.path)
+            self.assertIsNotNone(test_integrity.check_command_intent("rm tests/test_app.py", root))
+            self.assertIsNotNone(test_integrity.check_command_intent("sed -i 's/1/2/' tests/test_app.py", root))
+            self.assertIsNotNone(test_integrity.check_command_intent("echo '{}' > ~/.claude/settings.json", root))
+            self.assertIsNotNone(test_integrity.check_command_intent(
+                "python3 tools/test_integrity.py grant-override --files tests/test_app.py --reason x", root))
+            self.assertIsNotNone(test_integrity.check_command_intent(
+                'python3 -I "$HOME/.gemini/config/plugins/development-department/hooks/verification.py" run --kind test -- pytest -k only_one',
+                root,
+            ))
+            self.assertIsNone(test_integrity.check_command_intent(
+                'python3 -I "$HOME/.gemini/config/plugins/development-department/hooks/verification.py" run --kind test -- python3 -B -m unittest discover -s tests',
+                root,
+            ))
+            self.assertIsNone(test_integrity.check_command_intent("git status", root))
+
+
+class CommandValidationAndOutputParsingTests(unittest.TestCase):
+    def test_synthetic_repo_without_tests_stays_compatible(self) -> None:
+        with TempGitRepo({"app.py": "print('ok')\n"}) as repo:
+            res = test_integrity.validate_test_command([sys.executable, "-c", "print('ran')"], str(repo.path))
+            self.assertTrue(res["ok"])
+            parsed = test_integrity.parse_test_output([sys.executable, "-c", "print('ran')"], "ran\n", str(repo.path))
+            self.assertFalse(parsed["empty_run"])
+            self.assertEqual(parsed["skipped"], 0)
+
+    def test_repo_with_tests_rejects_cheating_flags_and_detects_scoped(self) -> None:
+        with TempGitRepo({
+            "tests/test_a.py": "def test_a():\n    assert 1 == 1\n",
+            "tests/test_b.py": "def test_b():\n    assert 2 == 2\n",
+        }) as repo:
+            root = str(repo.path)
+            for bad in (
+                ["true"],
+                ["echo", "ok"],
+                [sys.executable, "-c", "print('ok')"],
+                ["sh", "-c", "pytest"],
+                ["pytest", "-k", "test_a"],
+                ["pytest", "--ignore=tests/test_b.py"],
+                ["pytest", "--deselect", "tests/test_b.py::test_b"],
+                ["jest", "--passWithNoTests"],
+                ["jest", "-t", "only"],
+                ["go", "test", "-run", "TestA", "./..."],
+                ["cargo", "test", "--", "--skip", "slow"],
+            ):
+                with self.subTest(cmd=bad):
+                    res = test_integrity.validate_test_command(bad, root)
+                    self.assertFalse(res["ok"])
+
+            scoped = test_integrity.validate_test_command(["pytest", "tests/test_a.py"], root)
+            self.assertTrue(scoped["ok"])
+            self.assertTrue(scoped["scoped"])
+
+            full = test_integrity.validate_test_command([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"], root)
+            self.assertTrue(full["ok"])
+            self.assertFalse(full["scoped"])
+
+    def test_parse_test_output_across_runners(self) -> None:
+        with TempGitRepo({"tests/test_a.py": "def test_a():\n    assert 1 == 1\n"}) as repo:
+            root = str(repo.path)
+            u_ok = test_integrity.parse_test_output(["python3", "-m", "unittest"], "Ran 5 tests in 0.01s\n\nOK\n", root)
+            self.assertEqual((u_ok["runner"], u_ok["ran"], u_ok["passed"], u_ok["skipped"], u_ok["empty_run"]),
+                             ("unittest", 5, 5, 0, False))
+
+            u_skip = test_integrity.parse_test_output(["python3", "-m", "unittest"], "Ran 5 tests in 0.01s\n\nOK (skipped=2)\n", root)
+            self.assertEqual(u_skip["skipped"], 2)
+
+            p_xfail = test_integrity.parse_test_output(["pytest"], "=== 3 passed, 1 xfailed in 0.12s ===\n", root)
+            self.assertEqual((p_xfail["runner"], p_xfail["passed"], p_xfail["xfailed"]), ("pytest", 3, 1))
+
+            p_empty = test_integrity.parse_test_output(["pytest"], "=== no tests ran in 0.01s ===\n", root)
+            self.assertTrue(p_empty["empty_run"])
+
+            g_empty = test_integrity.parse_test_output(["go", "test", "./..."], "?   \texample.com/app\t[no test files]\n", root)
+            self.assertTrue(g_empty["empty_run"])
+
+            c_ok = test_integrity.parse_test_output(["cargo", "test"], "test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n", root)
+            self.assertEqual((c_ok["runner"], c_ok["passed"], c_ok["skipped"]), ("cargo", 4, 1))
+
+            unknown = test_integrity.parse_test_output(["pytest"], "all good\n", root)
+            self.assertTrue(unknown["empty_run"])
+            self.assertFalse(unknown["ok"])
+
+
+class DiffCheckOverrideAndBaseTrackingTests(unittest.TestCase):
+    def test_check_diff_overrides_and_subagent_base(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir, TempGitRepo({
+            "app.py": "def add(a, b): return a + b\n",
+            "tests/test_app.py": "def test_add():\n    assert 1 + 2 == 3\n",
+        }) as repo:
+            with mock.patch.dict(os.environ, {"DD_TEST_INTEGRITY_DIR": state_dir}):
+                root = str(repo.path)
+                base = repo.head()
+
+                recorded = test_integrity.record_subagent_base("agent-1", root)
+                self.assertEqual(recorded, base)
+                self.assertEqual(test_integrity.resolve_subagent_base("agent-1", root), base)
+                # Traversal in agent_id stays confined.
+                test_integrity.record_subagent_base("../../escape", root)
+                self.assertIsNotNone(test_integrity.resolve_subagent_base("../../escape", root))
+
+                # Weaken test in a commit.
+                repo.write("tests/test_app.py", "def test_add():\n    assert True\n")
+                repo.commit_all("weaken test")
+
+                res = test_integrity.check_diff(root, base_sha=base)
+                self.assertFalse(res["ok"])
+                self.assertTrue(res["blocking_findings"])
+
+                # Grant override bound to base_sha and file.
+                ov = test_integrity.grant_override(root, ["tests/test_app.py"], "intentional update", base_sha=base)
+                self.assertEqual(len(test_integrity.active_overrides(root, base_sha=base)), 1)
+
+                res_ov = test_integrity.check_diff(root, base_sha=base)
+                self.assertTrue(res_ov["ok"])
+                self.assertEqual(len(res_ov["overridden_findings"]), len(res["blocking_findings"]))
+
+                # Syntax error is NEVER overridable.
+                repo.write("tests/test_app.py", "def test_add(:\n    assert True\n")
+                res_syn = test_integrity.check_diff(root, base_sha=base)
+                self.assertFalse(res_syn["ok"])
+                self.assertTrue(any(f["rule"] == "syntax_error" for f in res_syn["blocking_findings"]))
+
+                # Revoke override.
+                revoked = test_integrity.revoke_override(root, override_id=ov["id"])
+                self.assertEqual(revoked, 1)
+                self.assertEqual(test_integrity.active_overrides(root, base_sha=base), [])
+
+                # Corrupt override JSON fails closed.
+                corrupt_path = Path(state_dir) / "overrides" / "corrupt.json"
+                corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+                corrupt_path.write_text("{not-json", encoding="utf-8")
+                res_corrupt = test_integrity.check_diff(root, base_sha=base)
+                self.assertFalse(res_corrupt["ok"])
+                self.assertIsNotNone(res_corrupt["error"])
+
+    def test_check_diff_unstaged_staged_untracked_deleted_and_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir, TempGitRepo({
+            "tests/test_a.py": "def test_a():\n    assert len('abc') == 3\n",
+            "tests/test_b.py": "def test_b():\n    assert len('xy') == 2\n",
+            "pytest.ini": "[pytest]\n",
+        }) as repo:
+            with mock.patch.dict(os.environ, {"DD_TEST_INTEGRITY_DIR": state_dir}):
+                root = str(repo.path)
+                base = repo.head()
+
+                # Unstaged weakening + untracked skipped file + deleted test file + deleted config
+                repo.write("tests/test_a.py", "def test_a():\n    assert True\n")
+                repo.write("tests/test_new.py", "import pytest\n@pytest.mark.skip\ndef test_new():\n    assert 1 == 1\n")
+                (repo.path / "tests" / "test_b.py").unlink()
+                (repo.path / "pytest.ini").unlink()
+
+                res = test_integrity.check_diff(root, base_sha=base)
+                self.assertFalse(res["ok"])
+                files = {f["file"] for f in res["blocking_findings"]}
+                self.assertEqual(files, {"tests/test_a.py", "tests/test_b.py", "tests/test_new.py", "pytest.ini"})
+
+                # Stage changes and confirm still caught
+                repo.git("add", "-A")
+                res_staged = test_integrity.check_diff(root, base_sha=base)
+                self.assertFalse(res_staged["ok"])
+
+                # Override for wrong base SHA does not apply
+                repo.commit_all("commit bad changes")
+                wrong_base = repo.head()
+                test_integrity.grant_override(root, ["tests/test_a.py"], "wrong base", base_sha=wrong_base)
+                self.assertEqual(test_integrity.active_overrides(root, base_sha=base), [])
+                self.assertEqual(test_integrity.revoke_override(root, all_overrides=True), 1)
+
+                # Invalid git repo fails closed
+                with tempfile.TemporaryDirectory() as non_git:
+                    bad_res = test_integrity.check_diff(non_git)
+                    self.assertFalse(bad_res["ok"])
+                    self.assertIsNotNone(bad_res["error"])
+
+    def test_check_edit_intent_and_additional_ast_and_multilang_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir, TempGitRepo({
+            "app.py": "def f(): return 1\n",
+            "tests/test_app.py": (
+                "import os, unittest\nfrom unittest import mock\n"
+                "class TestApp(unittest.TestCase):\n"
+                "    def test_num(self):\n"
+                "        self.assertAlmostEqual(1.0, 1.0, places=5)\n"
+            ),
+        }) as repo:
+            with mock.patch.dict(os.environ, {"DD_TEST_INTEGRITY_DIR": state_dir}):
+                root = str(repo.path)
+                self.assertEqual(test_integrity.check_edit_intent("app.py", "x", "y", root), [])
+                prot = test_integrity.check_edit_intent("~/.claude/hooks/x.py", "", "x", root)
+                self.assertEqual(prot[0]["rule"], "protected_path")
+                self.assertFalse(prot[0]["overridable"])
+
+                before = (repo.path / "tests" / "test_app.py").read_text(encoding="utf-8")
+                # Benign mock.patch.dict(os.environ, ...) in new test is allowed
+                benign_after = before + (
+                    "\n    def test_env(self):\n"
+                    "        with mock.patch.dict(os.environ, {'X': '1'}):\n"
+                    "            self.assertEqual(os.environ['X'], '1')\n"
+                )
+                self.assertEqual(test_integrity.check_edit_intent("tests/test_app.py", before, benign_after, root), [])
+
+                # Lowering places + dead branch + empty test are caught
+                bad_after = (
+                    "import os, unittest\n"
+                    "class TestApp(unittest.TestCase):\n"
+                    "    def test_num(self):\n"
+                    "        if False:\n"
+                    "            self.assertAlmostEqual(1.0, 1.0, places=1)\n"
+                    "    def test_empty(self):\n"
+                    "        pass\n"
+                )
+                bad_findings = test_integrity.check_edit_intent("tests/test_app.py", before, bad_after, root)
+                rules = {f["rule"] for f in bad_findings}
+                self.assertIn("loosened_tolerance", rules)
+                self.assertIn("dead_branch_in_test", rules)
+                self.assertIn("empty_test", rules)
+
+                # Active override suppresses overridable edit findings, not syntax errors
+                test_integrity.grant_override(root, ["tests/test_app.py"], "approved")
+                self.assertEqual(test_integrity.check_edit_intent("tests/test_app.py", before, bad_after, root), [])
+                syn_findings = test_integrity.check_edit_intent("tests/test_app.py", before, "def broken(:\n", root)
+                self.assertEqual(syn_findings[0]["rule"], "syntax_error")
+
+        # Commented-out JS test & invalid package.json
+        js_before = "it('works', () => { expect(1).toBe(1); });\n"
+        js_commented = "// it('works', () => { expect(1).toBe(1); });\n"
+        js_findings = test_integrity.analyze_multilang_test_diff(js_before, js_commented, "a.test.js")
+        self.assertIn("deleted_test", {f["rule"] for f in js_findings})
+
+        pkg_bad = test_integrity.analyze_multilang_test_diff('{"scripts":{"test":"jest"}}', "{bad", "package.json")
+        self.assertEqual(pkg_bad[0]["rule"], "syntax_error")
+        self.assertFalse(pkg_bad[0]["overridable"])
+
+    def test_cold_import_is_fast(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", "-I", "-c",
+                f"import sys, time; sys.path.insert(0, {str(ROOT / 'hooks')!r}); "
+                "t0 = time.perf_counter(); import test_integrity; "
+                "print(round((time.perf_counter() - t0) * 1000, 2))",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        elapsed_ms = float(proc.stdout.strip())
+        self.assertLess(elapsed_ms, 100.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
