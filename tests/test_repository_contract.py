@@ -96,10 +96,11 @@ class RepositoryContract(unittest.TestCase):
 
     def test_agy_agents_declare_valid_effort(self):
         valid_efforts = {"none", "low", "medium", "high", "xhigh", "max"}
-        high_effort_agents = {
-            "feature-planner.md",
-            "feature-builder.md",
-            "security-reviewer.md",
+        low_effort_agents = {
+            "team-lead.md",
+            "codebase-scout.md",
+            "boilerplate-renamer.md",
+            "test-writer.md",
         }
         agy_agents = sorted((ROOT / "agy-plugin" / "agents").glob("*.md"))
         self.assertEqual(len(agy_agents), 10)
@@ -107,7 +108,7 @@ class RepositoryContract(unittest.TestCase):
             with self.subTest(agent=agy_path.name):
                 effort = self._frontmatter_value(agy_path, "effort")
                 self.assertIn(effort, valid_efforts)
-                expected = "high" if agy_path.name in high_effort_agents else "medium"
+                expected = "low" if agy_path.name in low_effort_agents else "medium"
                 self.assertEqual(effort, expected)
 
 
