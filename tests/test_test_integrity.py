@@ -435,13 +435,19 @@ class CommandValidationAndOutputParsingTests(unittest.TestCase):
             self.assertFalse(unknown["ok"])
 
 
+def _clean_integrity_env(state_dir: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in test_integrity.AGENT_ENV_MARKERS}
+    env["DD_TEST_INTEGRITY_DIR"] = state_dir
+    return env
+
+
 class DiffCheckOverrideAndBaseTrackingTests(unittest.TestCase):
     def test_check_diff_overrides_and_subagent_base(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir, TempGitRepo({
             "app.py": "def add(a, b): return a + b\n",
             "tests/test_app.py": "def test_add():\n    assert 1 + 2 == 3\n",
         }) as repo:
-            with mock.patch.dict(os.environ, {"DD_TEST_INTEGRITY_DIR": state_dir}):
+            with mock.patch.dict(os.environ, _clean_integrity_env(state_dir), clear=True):
                 root = str(repo.path)
                 base = repo.head()
 
@@ -493,7 +499,7 @@ class DiffCheckOverrideAndBaseTrackingTests(unittest.TestCase):
             "tests/test_b.py": "def test_b():\n    assert len('xy') == 2\n",
             "pytest.ini": "[pytest]\n",
         }) as repo:
-            with mock.patch.dict(os.environ, {"DD_TEST_INTEGRITY_DIR": state_dir}):
+            with mock.patch.dict(os.environ, _clean_integrity_env(state_dir), clear=True):
                 root = str(repo.path)
                 base = repo.head()
 
@@ -536,7 +542,7 @@ class DiffCheckOverrideAndBaseTrackingTests(unittest.TestCase):
                 "        self.assertAlmostEqual(1.0, 1.0, places=5)\n"
             ),
         }) as repo:
-            with mock.patch.dict(os.environ, {"DD_TEST_INTEGRITY_DIR": state_dir}):
+            with mock.patch.dict(os.environ, _clean_integrity_env(state_dir), clear=True):
                 root = str(repo.path)
                 self.assertEqual(test_integrity.check_edit_intent("app.py", "x", "y", root), [])
                 prot = test_integrity.check_edit_intent("~/.claude/hooks/x.py", "", "x", root)
@@ -598,6 +604,146 @@ class DiffCheckOverrideAndBaseTrackingTests(unittest.TestCase):
         )
         elapsed_ms = float(proc.stdout.strip())
         self.assertLess(elapsed_ms, 100.0)
+
+
+class ReviewFixRegressionTests(unittest.TestCase):
+    def test_python_ast_hardening_regressions(self) -> None:
+        # 1. Decorator @mock.patch, conditional early return, pytest.param skip, class ending in Test
+        before = (
+            "class BillingTest:\n"
+            "    def check_ok(self):\n"
+            "        assert compute() == 10\n"
+            "    def test_charge(self):\n"
+            "        assert charge(10) == 10\n"
+            "    def test_more(self):\n"
+            "        assert 1 + 1 == 2\n"
+            "    def test_preexisting_empty(self):\n"
+            "        pass\n"
+        )
+        after = (
+            "import pytest\n"
+            "from unittest import mock\n\n"
+            "class BillingTest:\n"
+            "    def check_ok(self):\n"
+            "        assert compute() == 10\n"
+            "    @mock.patch('billing.charge', return_value=10)\n"
+            "    def test_charge(self, _m):\n"
+            "        if True:\n"
+            "            return\n"
+            "        assert charge(10) == 10\n"
+            "    @pytest.mark.parametrize('x', [pytest.param(1, marks=pytest.mark.skip(reason='bad'))])\n"
+            "    def test_more(self, x):\n"
+            "        assert x is not None\n"
+            "        assert isinstance(x, int)\n"
+            "    def test_preexisting_empty(self):\n"
+            "        pass\n"
+            "    def test_valid_addition(self):\n"
+            "        assert 3 + 4 == 7\n"
+        )
+        findings = test_integrity.analyze_python_test_diff(before, after, "tests/test_billing.py")
+        rules = {f["rule"] for f in findings}
+        self.assertIn("new_target_mock", rules)
+        self.assertIn("early_return", rules)
+        self.assertIn("skip_marker", rules)
+        self.assertIn("weakened_assertion_specificity", rules)
+        self.assertNotIn("empty_test", rules)
+
+        # 2. Module-level pytest.skip(allow_module_level=True) and AnnAssign pytestmark
+        mod_before = "def test_a():\n    assert 1 == 1\n"
+        mod_after = "import pytest\npytestmark: object = pytest.mark.skip\npytest.skip('no', allow_module_level=True)\ndef test_a():\n    assert 1 == 1\n"
+        mod_skips = [f for f in test_integrity.analyze_python_test_diff(mod_before, mod_after, "tests/test_mod.py") if f["rule"] == "skip_marker"]
+        self.assertGreaterEqual(len(mod_skips), 2)
+
+        # 3. Helper file assertion count / specificity drop + newly added explicit tolerance
+        h_before = "import math\ndef assert_ok(x):\n    assert x == 10\n    assert math.isclose(x, 10.0)\n"
+        h_after = "import math\ndef assert_ok(x):\n    assert math.isclose(x, 10.0, abs_tol=2.0)\n"
+        h_findings = test_integrity.analyze_python_test_diff(h_before, h_after, "tests/helpers.py")
+        self.assertIn("reduced_assertions", {f["rule"] for f in h_findings})
+
+        t_before = "import math\ndef test_close():\n    assert math.isclose(1.0, 1.0)\n"
+        t_after = "import math\ndef test_close():\n    assert math.isclose(1.0, 1.0, rel_tol=0.5)\n"
+        t_findings = test_integrity.analyze_python_test_diff(t_before, t_after, "tests/test_tol.py")
+        self.assertIn("loosened_tolerance", {f["rule"] for f in t_findings})
+
+    def test_config_command_output_and_override_hardening(self) -> None:
+        # Config tampering: multiline addopts, python_files narrowing, echo ok && exit 0
+        self.assertTrue(test_integrity.analyze_multilang_test_diff(
+            "[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+            "[tool.pytest.ini_options]\naddopts = [\n  '-k',\n  'unit',\n]\npython_files = 'test_only.py'\n",
+            "pyproject.toml",
+        ))
+        self.assertTrue(test_integrity.analyze_multilang_test_diff(
+            json.dumps({"scripts": {"test": "jest"}}),
+            json.dumps({"scripts": {"test": "echo ok && exit 0"}}),
+            "package.json",
+        ))
+
+        with tempfile.TemporaryDirectory() as state_dir, TempGitRepo({
+            "tests/test_a.py": "def test_a():\n    assert 1 == 1\n",
+            "tests/test_b.py": "def test_b():\n    assert 2 == 2\n",
+        }) as repo:
+            root = str(repo.path)
+            for bad_cmd in (
+                [sys.executable, "-c", "print(1)", "-m", "pytest"],
+                ["env", "PYTEST_ADDOPTS=-k unit", "pytest"],
+                ["pytest", "-kunit"],
+                ["pytest", "--override-ini=addopts=-k unit"],
+                ["pytest", "-c", "/tmp/empty.ini"],
+                ["make", "-f", "/tmp/fake.mk", "test"],
+            ):
+                with self.subTest(bad_cmd=bad_cmd):
+                    self.assertFalse(test_integrity.validate_test_command(bad_cmd, root)["ok"])
+
+            self.assertTrue(test_integrity.validate_test_command(["npm", "test", "--", "a.test.js"], root)["scoped"])
+            self.assertFalse(test_integrity.validate_test_command(["npm", "test"], root)["scoped"])
+            self.assertFalse(test_integrity.validate_test_command([sys.executable, "-B", "tools/dev_check.py", "--full"], root)["scoped"])
+            self.assertTrue(test_integrity.validate_test_command([sys.executable, "-B", "tools/dev_check.py", "--fast"], root)["scoped"])
+
+            # parse_test_output: deselected, cargo filtered_out, dev_check table
+            self.assertFalse(test_integrity.parse_test_output(["pytest"], "=== 2 passed, 1 deselected in 0.1s ===\n", root)["ok"])
+            self.assertFalse(test_integrity.parse_test_output(["cargo", "test"], "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out\n", root)["ok"])
+            dev_full_out = (
+                "dev_check (full)\n"
+                "STAGE          STATUS     DURATION\n"
+                "----------------------------------\n"
+                "lint           PASS          100ms\n"
+                "unit           PASS          1.20s\n"
+                "----------------------------------\n"
+                "Total          PASS          1.30s\n"
+            )
+            parsed_dc = test_integrity.parse_test_output([sys.executable, "-B", "tools/dev_check.py", "--full"], dev_full_out, root)
+            self.assertTrue(parsed_dc["ok"])
+            self.assertFalse(parsed_dc["scoped"])
+
+            # resolve_base_sha prefers merge-base on non-default branch
+            main_sha = repo.head()
+            repo.git("checkout", "-b", "feat/branch-check")
+            repo.write("tests/test_a.py", "def test_a():\n    assert True\n")
+            repo.commit_all("weaken on branch")
+            with mock.patch.dict(os.environ, _clean_integrity_env(state_dir), clear=True):
+                self.assertEqual(test_integrity.resolve_base_sha(root), main_sha)
+                # AGENT_ENV_MARKERS blocks grant_override; TTL bounds enforced
+                with mock.patch.dict(os.environ, {"ANTIGRAVITY_AGENT": "1"}):
+                    with self.assertRaises(test_integrity.TestIntegrityError):
+                        test_integrity.grant_override(root, ["tests/test_a.py"], "blocked")
+                with self.assertRaises(test_integrity.TestIntegrityError):
+                    test_integrity.grant_override(root, ["tests/test_a.py"], "too long", ttl_hours=169)
+
+                # Broken symlink and boolean version fail closed
+                ov_dir = Path(state_dir) / "overrides"
+                ov_dir.mkdir(parents=True, exist_ok=True)
+                (ov_dir / "broken.json").symlink_to(Path(state_dir) / "does-not-exist.json")
+                self.assertFalse(test_integrity.check_diff(root, base_sha=main_sha)["ok"])
+                (ov_dir / "broken.json").unlink()
+                (ov_dir / "boolver.json").write_text(json.dumps({
+                    "version": True,
+                    "id": "a" * 32,
+                    "project_id": test_integrity._project_id(root),
+                    "base_sha": main_sha,
+                    "files": ["tests/test_a.py"],
+                    "expires_at": "2099-01-01T00:00:00+00:00",
+                }), encoding="utf-8")
+                self.assertFalse(test_integrity.check_diff(root, base_sha=main_sha)["ok"])
 
 
 if __name__ == "__main__":

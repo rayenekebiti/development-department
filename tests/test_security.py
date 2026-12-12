@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -1116,20 +1117,15 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
         }) as repo:
             tmp = Path(tmp_str)
             env = self._guard_env(tmp)
-            old_dir = os.environ.get("DD_TEST_INTEGRITY_DIR")
-            os.environ["DD_TEST_INTEGRITY_DIR"] = env["DD_TEST_INTEGRITY_DIR"]
-            try:
+            clean_env = {k: v for k, v in os.environ.items() if k not in self.ti.AGENT_ENV_MARKERS}
+            clean_env["DD_TEST_INTEGRITY_DIR"] = env["DD_TEST_INTEGRITY_DIR"]
+            with mock.patch.dict(os.environ, clean_env, clear=True):
                 self.ti.grant_override(
                     str(repo.path),
                     ["tests/test_app.py", "conftest.py", "package.json"],
                     "Intentional test and config update",
                     base_sha=repo.head(),
                 )
-            finally:
-                if old_dir is None:
-                    os.environ.pop("DD_TEST_INTEGRITY_DIR", None)
-                else:
-                    os.environ["DD_TEST_INTEGRITY_DIR"] = old_dir
 
             # Sanity: overridable edit inside covered file IS allowed.
             allowed_update = (
@@ -1229,6 +1225,93 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 },
                 env=env,
                 msg="expired override Agy",
+            )
+
+    def test_dual_runtime_blocks_command_and_symlink_bypasses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
+            "app.py": "VALUE = 1\n",
+            "tests/test_app.py": "def test_ok():\n    assert len('abc') == 3\n",
+        }) as repo:
+            tmp = Path(tmp_str)
+            env = self._guard_env(tmp)
+            bypass_cmds = [
+                "rm tests/test_app.py # verification.py show",
+                "python3 -I hooks/verification.py run --kind check -- rm tests/test_app.py",
+                "echo x >pytest.ini",
+                "echo x >tests/test_app.py",
+                "rm -rf tests",
+                "sed --in-place 's/1/2/' tests/test_app.py",
+                "cp /dev/null tests/test_app.py",
+                "git checkout -- tests/test_app.py",
+                "git restore tests/test_app.py",
+                "python3 -c \"open('tests/test_app.py', 'w').write('pass')\"",
+                "cat ~/.claude/\"settings.json\"",
+                "ls ~/.gemini/hooks-state/dev",
+                "ls ~/.claude/tools/development-department/test_integrity.py",
+                "echo $AGY_ROLE_STATE_DIR",
+                "echo $TEAM_LOOP_STATE_DIR",
+                "DD_TEST_INTEGRITY_BASE=HEAD pytest",
+                "echo 'unclosed",
+            ]
+            for cmd in bypass_cmds:
+                with self.subTest(cmd=cmd):
+                    self._assert_claude_denied(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Bash",
+                            "cwd": str(repo.path),
+                            "tool_input": {"command": cmd},
+                        },
+                        cwd=repo.path,
+                        env=env,
+                        msg=f"Claude Bash bypass {cmd}",
+                    )
+                    self._assert_agy_denied(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "cwd": str(repo.path),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                        },
+                        env=env,
+                        msg=f"Agy run_command bypass {cmd}",
+                    )
+
+            # Symlink inside repo pointing to a test file must still check test integrity.
+            alias_link = repo.path / "helper_alias.py"
+            alias_link.symlink_to(repo.path / "tests" / "test_app.py")
+            weakened_src = "def test_ok():\n    assert True\n"
+            self._assert_claude_denied(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Write",
+                    "cwd": str(repo.path),
+                    "tool_input": {"file_path": "helper_alias.py", "content": weakened_src},
+                },
+                cwd=repo.path,
+                env=env,
+                msg="Claude Write via symlink to test file",
+            )
+            self._assert_agy_denied(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {"name": "write_file", "args": {"Path": str(alias_link), "Content": weakened_src}},
+                },
+                env=env,
+                msg="Agy write_file via symlink to test file",
+            )
+
+            # Null byte in cwd is cleanly denied by Claude guard.
+            self._assert_claude_denied(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "cwd": str(repo.path) + "\x00bad",
+                    "tool_input": {"command": "git status"},
+                },
+                cwd=repo.path,
+                env=env,
+                msg="Claude Bash null byte in cwd",
             )
 
 

@@ -579,6 +579,7 @@ class TestAgyHookChainE2E(unittest.TestCase):
                     "hookEventName": "Stop",
                     "conversationId": "child-bld",
                     "rootConversationId": "root-e2e",
+                    "cwd": str(repo.path),
                     "transcriptPath": str(bld_tx),
                     "lastAssistantMessage": "VERIFICATION BLOCKED: database fixture container unavailable",
                     "terminationReason": "NO_TOOL_CALL",

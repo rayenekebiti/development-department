@@ -512,12 +512,14 @@ class TestIntegrityEnforcementTest(RepositoryCase):
             verification.finalize([ev_committed["id"]], str(self.repo), False, base_sha=self.base_sha)
 
         # 5. team_loop surfaces test-integrity failure cleanly when FINALIZED record's override is revoked.
-        ov = test_integrity.grant_override(
-            str(self.repo),
-            ["tests/test_one.py"],
-            "intentional spec update",
-            base_sha=self.base_sha,
-        )
+        clean_op_env = {k: v for k, v in os.environ.items() if k not in test_integrity.AGENT_ENV_MARKERS}
+        with mock.patch.dict(os.environ, clean_op_env, clear=True):
+            ov = test_integrity.grant_override(
+                str(self.repo),
+                ["tests/test_one.py"],
+                "intentional spec update",
+                base_sha=self.base_sha,
+            )
         with contextlib.redirect_stdout(io.StringIO()):
             final = verification.finalize([ev_committed["id"]], str(self.repo), False, base_sha=self.base_sha)
         test_integrity.revoke_override(str(self.repo), ov["id"])
@@ -545,12 +547,14 @@ class TestIntegrityEnforcementTest(RepositoryCase):
         subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "intentional weakening"], check=True)
         ev = self.run_test_cmd([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"])
 
-        ov = test_integrity.grant_override(
-            str(self.repo),
-            ["tests/test_one.py"],
-            "approved tolerance change",
-            base_sha=self.base_sha,
-        )
+        clean_op_env = {k: v for k, v in os.environ.items() if k not in test_integrity.AGENT_ENV_MARKERS}
+        with mock.patch.dict(os.environ, clean_op_env, clear=True):
+            ov = test_integrity.grant_override(
+                str(self.repo),
+                ["tests/test_one.py"],
+                "approved tolerance change",
+                base_sha=self.base_sha,
+            )
         with contextlib.redirect_stdout(io.StringIO()) as out:
             rc = verification.main(
                 ["finalize", "--evidence", ev["id"], "--cwd", str(self.repo), "--base", self.base_sha]

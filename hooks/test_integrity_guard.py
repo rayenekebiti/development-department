@@ -116,6 +116,8 @@ def evaluate_pretool(event: dict) -> str | None:
         return None
 
     raw_cwd = event.get("cwd")
+    if isinstance(raw_cwd, str) and "\x00" in raw_cwd:
+        return "Blocked: null byte in cwd"
     has_explicit_cwd = isinstance(raw_cwd, str) and bool(raw_cwd.strip())
     cwd = os.path.abspath(raw_cwd) if has_explicit_cwd else os.getcwd()
 
@@ -142,27 +144,37 @@ def evaluate_pretool(event: dict) -> str | None:
         else:
             abs_file = os.path.abspath(os.path.join(cwd, expanded))
 
-        prot_real = ti.protected_path_reason(os.path.realpath(abs_file), allow_repo_source=True)
+        prot_abs = ti.protected_path_reason(abs_file, allow_repo_source=True)
+        if prot_abs:
+            return f"Blocked: {prot_abs}"
+
+        real_file = os.path.realpath(abs_file)
+        prot_real = ti.protected_path_reason(real_file, allow_repo_source=True)
         if prot_real:
             return f"Blocked: {prot_real}"
 
-        effective_root = cwd
-        if not has_explicit_cwd and os.path.isabs(expanded):
-            effective_root = _infer_git_root(abs_file, cwd)
+        git_root = _infer_git_root(real_file, cwd)
+        if git_root == cwd and real_file != abs_file:
+            git_root = _infer_git_root(abs_file, cwd)
 
-        rel_path = expanded
-        try:
-            candidate_rel = os.path.relpath(abs_file, effective_root)
-            if not candidate_rel.startswith(".."):
-                rel_path = candidate_rel
-        except ValueError:
-            pass
+        def _rel_or_raw(path: str, fallback: str) -> str:
+            try:
+                cand = os.path.relpath(path, git_root)
+                if cand != ".." and not cand.startswith(".." + os.sep):
+                    return cand
+            except ValueError:
+                pass
+            return fallback
 
-        if not (ti.is_test_file(rel_path) or ti.is_test_config_file(rel_path)):
+        rel_abs = _rel_or_raw(abs_file, expanded)
+        rel_real = _rel_or_raw(real_file, real_file)
+        abs_is_test = ti.is_test_file(rel_abs) or ti.is_test_config_file(rel_abs)
+        real_is_test = ti.is_test_file(rel_real) or ti.is_test_config_file(rel_real)
+        if not (abs_is_test or real_is_test):
             return None
 
         try:
-            with open(abs_file, encoding="utf-8", errors="replace") as handle:
+            with open(real_file, encoding="utf-8", errors="replace") as handle:
                 before_src = handle.read()
         except FileNotFoundError:
             before_src = ""
@@ -170,7 +182,10 @@ def evaluate_pretool(event: dict) -> str | None:
             return f"Blocked: cannot read '{file_path}' for test-integrity check: {exc}"
 
         after_src = _simulate_after_source(tool_name, tool_input, before_src)
-        findings = ti.check_edit_intent(expanded, before_src, after_src, root=effective_root)
+        target_for_intent = rel_real if real_is_test else rel_abs
+        findings = ti.check_edit_intent(target_for_intent, before_src, after_src, root=git_root)
+        if abs_is_test and real_is_test and rel_abs != rel_real:
+            findings.extend(ti.check_edit_intent(rel_abs, before_src, after_src, root=git_root))
         blocking = [f for f in findings if f.get("severity", "error") == "error"]
         if blocking:
             return _format_findings(blocking)

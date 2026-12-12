@@ -246,7 +246,9 @@ class TestIntegrityGuardPreToolTests(unittest.TestCase):
             _assert_denied(self, _run_guard(rep_ev, cwd=repo.path, env=env), "vacuous_assert")
 
             # Active override allows overridable edit on covered file, not syntax error or uncovered file.
-            with mock.patch.dict(os.environ, env):
+            clean_env = {k: v for k, v in os.environ.items() if k not in test_integrity.AGENT_ENV_MARKERS}
+            clean_env.update(env)
+            with mock.patch.dict(os.environ, clean_env, clear=True):
                 test_integrity.grant_override(str(repo.path), ["tests/test_app.py"], "spec changed")
 
             _assert_allowed(self, _run_guard(weak_ev, cwd=repo.path, env=env))

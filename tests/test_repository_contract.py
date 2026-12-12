@@ -363,7 +363,7 @@ class RepositoryContract(unittest.TestCase):
         pretool_groups = agy_hooks["test-integrity-guard"]["PreToolUse"]
         self.assertTrue(pretool_groups)
         matcher = pretool_groups[0].get("matcher", "")
-        for tool_name in ("run_command", "edit_file", "write_file", "invoke_subagent"):
+        for tool_name in ("run_command", "edit_file", "write_file", "invoke_subagent", "mcp_.*"):
             self.assertIn(tool_name, matcher)
         cmds = _iter_hook_commands(pretool_groups)
         self.assertIn("python3 -I ./hooks/agy_test_integrity_guard.py", cmds)

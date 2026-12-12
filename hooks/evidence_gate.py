@@ -13,10 +13,7 @@ import sys
 
 # Settings run hooks with `python3 -I`, which leaves this directory off sys.path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    import test_integrity  # noqa: E402
-except ModuleNotFoundError:
-    test_integrity = None
+import test_integrity  # noqa: E402
 import verification  # noqa: E402
 
 BLOCKER = re.compile(r"^\s*VERIFICATION BLOCKED:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
@@ -31,8 +28,6 @@ REQUIRED_KIND = {
 
 
 def _check_worktree_diff(event, target_dir):
-    if test_integrity is None:
-        return
     base_sha = event.get("base_sha") or test_integrity.resolve_subagent_base(
         event.get("agent_id", ""), target_dir
     )
@@ -41,18 +36,56 @@ def _check_worktree_diff(event, target_dir):
         raise verification.VerificationError(verification.format_integrity_error(diff_report))
 
 
+def _is_git_checkout(path):
+    if not isinstance(path, str) or not path or "\x00" in path or not os.path.isdir(path):
+        return False
+    return verification.git(path, "rev-parse", "--show-toplevel", check=False).returncode == 0
+
+
 def _check_blocker_diff(event, msg_text):
     worktrees = WORKTREE.findall(msg_text)
-    if len(worktrees) == 1 and os.path.isabs(worktrees[0]):
-        target = worktrees[0]
+    if len(worktrees) > 1:
+        raise verification.VerificationError(
+            "Report at most one `WORKTREE: <absolute path>` line for VERIFICATION BLOCKED."
+        )
+
+    cwd = event.get("cwd")
+    cwd_is_git = _is_git_checkout(cwd)
+
+    if len(worktrees) == 1:
+        target = worktrees[0].strip()
+        if not os.path.isabs(target):
+            raise verification.VerificationError(
+                f"Reported WORKTREE {target!r} must be an absolute path."
+            )
         if not os.path.isdir(target):
             raise verification.VerificationError(f"Reported WORKTREE {target!r} does not exist.")
+        if not _is_git_checkout(target):
+            raise verification.VerificationError(
+                f"Reported WORKTREE {target!r} is not a git checkout."
+            )
+        if cwd_is_git:
+            try:
+                target_root = test_integrity._git_root(target)
+                cwd_root = test_integrity._git_root(cwd)
+                if test_integrity._project_id(target_root) != test_integrity._project_id(cwd_root):
+                    raise verification.VerificationError(
+                        "Reported WORKTREE belongs to a different repository than cwd."
+                    )
+            except test_integrity.TestIntegrityError as exc:
+                raise verification.VerificationError(str(exc)) from exc
+            if os.path.realpath(target_root) != os.path.realpath(cwd_root):
+                _check_worktree_diff(event, cwd)
         _check_worktree_diff(event, target)
         return
-    cwd = event.get("cwd")
-    if isinstance(cwd, str) and cwd and os.path.isdir(cwd):
-        if verification.git(cwd, "rev-parse", "--show-toplevel", check=False).returncode == 0:
-            _check_worktree_diff(event, cwd)
+
+    if cwd_is_git:
+        _check_worktree_diff(event, cwd)
+        return
+
+    raise verification.VerificationError(
+        "VERIFICATION BLOCKED requires a valid git checkout in cwd or a `WORKTREE: <absolute path>` line."
+    )
 
 
 def validate_event(event):

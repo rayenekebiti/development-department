@@ -454,9 +454,10 @@ class TestIntegrityCli(unittest.TestCase):
             self.assertEqual(r_agy.returncode, 0, r_agy.stderr)
             self.assertTrue(json.loads(r_agy.stdout)["summary"]["clean"])
 
-            # 2. Claude Code layout: ~/.claude/tools/development-department/test_integrity.py + ~/.claude/hooks/test_integrity.py
-            claude_tools = os.path.join(tmp, "home", ".claude", "tools", "development-department")
-            claude_hooks = os.path.join(tmp, "home", ".claude", "hooks")
+            # 2. Real install.sh Claude Code layout: ~/.claude/tools/development-department/test_integrity.py + ~/.claude/hooks/team/test_integrity.py
+            claude_home = os.path.join(tmp, "home-claude")
+            claude_tools = os.path.join(claude_home, ".claude", "tools", "development-department")
+            claude_hooks = os.path.join(claude_home, ".claude", "hooks", "team")
             os.makedirs(claude_tools, exist_ok=True)
             os.makedirs(claude_hooks, exist_ok=True)
             claude_cli = os.path.join(claude_tools, "test_integrity.py")
@@ -467,10 +468,22 @@ class TestIntegrityCli(unittest.TestCase):
                 ["status", "--project", repo, "--json"],
                 integrity_dir=idir,
                 script_path=claude_cli,
-                extra_env={"HOME": os.path.join(tmp, "home")},
+                extra_env={"HOME": claude_home},
             )
             self.assertEqual(r_claude.returncode, 0, r_claude.stderr)
             self.assertTrue(json.loads(r_claude.stdout)["summary"]["clean"])
+
+            # 3. Also verify ~/.claude/hooks/team lookup via HOME even when CLI is invoked via a symlink elsewhere
+            symlink_cli = os.path.join(tmp, "dd-test-integrity")
+            os.symlink(claude_cli, symlink_cli)
+            r_sym = _run_cli(
+                ["status", "--project", repo, "--json"],
+                integrity_dir=idir,
+                script_path=symlink_cli,
+                extra_env={"HOME": claude_home},
+            )
+            self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
+            self.assertTrue(json.loads(r_sym.stdout)["summary"]["clean"])
 
 
 if __name__ == "__main__":

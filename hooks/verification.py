@@ -24,10 +24,7 @@ import uuid
 _HOOKS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _HOOKS_DIR not in sys.path:
     sys.path.insert(0, _HOOKS_DIR)
-try:
-    import test_integrity  # noqa: E402
-except ModuleNotFoundError:
-    test_integrity = None
+import test_integrity  # noqa: E402
 
 CHECK_KINDS = ("test", "typecheck", "lint", "build", "check")
 ID = re.compile(r"^[0-9a-f]{32}$")
@@ -146,7 +143,7 @@ def run_check(kind, command, cwd):
     if not command:
         raise VerificationError("run requires a command after --")
     before = snapshot(cwd)
-    if kind == "test" and test_integrity is not None:
+    if kind == "test":
         cmd_check = test_integrity.validate_test_command(command, before["root"])
         if not cmd_check.get("ok"):
             raise VerificationError(cmd_check.get("reason") or "test command rejected")
@@ -191,7 +188,7 @@ def run_check(kind, command, cwd):
         "output_tail": output[-4000:],
         **after,
     }
-    if kind == "test" and test_integrity is not None:
+    if kind == "test":
         record["test_summary"] = test_integrity.parse_test_output(command, raw_output, before["root"])
     write_record(record)
     print(f"EVIDENCE: {record['id']} (exit {exit_code}; tree {after['tree_hash'][:12]})")
@@ -275,8 +272,9 @@ def github_ci(root, head):
 def validate_checks(ids, current, required_head=None, require_full_suite=False):
     if not ids:
         raise VerificationError("no EVIDENCE ids were supplied")
-    has_tests = None
+    has_tests = test_integrity.has_test_files(current["root"])
     records = []
+    has_passing_test = False
     for record_id in ids:
         record = load_record(record_id)
         if record.get("record_type") != "check":
@@ -291,9 +289,7 @@ def validate_checks(ids, current, required_head=None, require_full_suite=False):
             raise VerificationError(f"{record_id} is stale: files changed after that check")
         if required_head and record.get("head") != required_head:
             raise VerificationError(f"{record_id} ran on {record.get('head')}, not final HEAD {required_head}")
-        if record.get("kind") == "test" and test_integrity is not None:
-            if has_tests is None:
-                has_tests = test_integrity.has_test_files(current["root"])
+        if record.get("kind") == "test":
             if has_tests:
                 summary = record.get("test_summary")
                 if not isinstance(summary, dict):
@@ -305,15 +301,28 @@ def validate_checks(ids, current, required_head=None, require_full_suite=False):
                     raise VerificationError(f"{record_id} failed test integrity check: {reason}")
                 skipped = int(summary.get("skipped") or 0)
                 xfailed = int(summary.get("xfailed") or 0)
+                filtered = int(summary.get("filtered") or 0)
                 if skipped > 0 or xfailed > 0:
                     raise VerificationError(
                         f"{record_id} had {skipped} skipped and {xfailed} xfailed test(s)"
+                    )
+                if filtered > 0:
+                    raise VerificationError(
+                        f"{record_id} deselected or filtered {filtered} test(s)"
                     )
                 if require_full_suite and summary.get("scoped"):
                     raise VerificationError(
                         f"{record_id} is a scoped/subset test run; full-suite test run is required"
                     )
+                if summary.get("ok") is False:
+                    reason = summary.get("reason") or "test integrity check failed"
+                    raise VerificationError(f"{record_id} failed test integrity check: {reason}")
+            has_passing_test = True
         records.append(record)
+    if require_full_suite and has_tests and not has_passing_test:
+        raise VerificationError(
+            "Finalization requires at least one passing '--kind test' check for a repository with test files"
+        )
     return records
 
 
@@ -327,22 +336,17 @@ def finalize(ids, cwd, require_ci, base_sha=None):
     else:
         checks = validate_checks(ids, current, require_full_suite=True)
         ci = None
-    if test_integrity is not None:
-        diff_report = test_integrity.check_diff(current["root"], base_sha=base_sha)
-        if not diff_report.get("ok"):
-            raise VerificationError(format_integrity_error(diff_report))
-        active_ovs = diff_report.get("active_overrides") or []
-        overridden = diff_report.get("overridden_findings") or []
-        ti_payload = {
-            "base_sha": diff_report.get("base_sha"),
-            "ok": bool(diff_report.get("ok")),
-            "active_overrides": [ov.get("id") for ov in active_ovs if ov.get("id")],
-            "overridden_count": len(overridden),
-        }
-    else:
-        active_ovs = []
-        overridden = []
-        ti_payload = None
+    diff_report = test_integrity.check_diff(current["root"], base_sha=base_sha)
+    if not diff_report.get("ok"):
+        raise VerificationError(format_integrity_error(diff_report))
+    active_ovs = diff_report.get("active_overrides") or []
+    overridden = diff_report.get("overridden_findings") or []
+    ti_payload = {
+        "base_sha": diff_report.get("base_sha"),
+        "ok": bool(diff_report.get("ok")),
+        "active_overrides": [ov.get("id") for ov in active_ovs if ov.get("id")],
+        "overridden_count": len(overridden),
+    }
     record = {
         "version": 1,
         "record_type": "final",
@@ -386,12 +390,11 @@ def validate_final_message(message, cwd, require_ci=False):
             raise VerificationError("TEAM_REQUIRE_CI=1 requires finalization with --require-ci")
         if not current["clean"] or record.get("head") != current["head"] or ci.get("sha") != current["head"]:
             raise VerificationError("CI evidence is not bound to clean, current HEAD")
-    if test_integrity is not None:
-        ti_summary = record.get("test_integrity")
-        base_sha = ti_summary.get("base_sha") if isinstance(ti_summary, dict) else None
-        diff_report = test_integrity.check_diff(current["root"], base_sha=base_sha)
-        if not diff_report.get("ok"):
-            raise VerificationError(format_integrity_error(diff_report))
+    ti_summary = record.get("test_integrity")
+    base_sha = ti_summary.get("base_sha") if isinstance(ti_summary, dict) else None
+    diff_report = test_integrity.check_diff(current["root"], base_sha=base_sha)
+    if not diff_report.get("ok"):
+        raise VerificationError(format_integrity_error(diff_report))
     return record
 
 

@@ -32,6 +32,9 @@ def _load_core() -> Any:
         os.path.abspath(os.path.join(real_here, "..", "hooks")),
         os.path.abspath(os.path.join(here, "..", "..", "hooks")),
         os.path.abspath(os.path.join(real_here, "..", "..", "hooks")),
+        os.path.abspath(os.path.join(here, "..", "..", "hooks", "team")),
+        os.path.abspath(os.path.join(real_here, "..", "..", "hooks", "team")),
+        os.path.abspath(os.path.expanduser("~/.claude/hooks/team")),
         os.path.abspath(os.path.expanduser("~/.claude/hooks")),
         os.path.abspath(os.path.expanduser("~/.gemini/config/plugins/development-department/hooks")),
     ]

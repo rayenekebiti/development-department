@@ -117,25 +117,36 @@ def _evaluate_write_or_edit(name: str, args: dict, event_cwd: str | None) -> str
         if prot_real:
             return prot_real
 
-    rel_candidate = abs_file
-    if event_cwd:
-        try:
-            rel = os.path.relpath(abs_file, event_cwd)
-            if not rel.startswith(".."):
-                rel_candidate = rel
-        except ValueError:
-            pass
+    root = _resolve_root_for_file(real_file, event_cwd)
+    if root is None and real_file != abs_file:
+        root = _resolve_root_for_file(abs_file, event_cwd)
 
-    if not (test_integrity.is_test_file(rel_candidate) or test_integrity.is_test_config_file(rel_candidate)):
+    def _rel_or_raw(path: str) -> str:
+        base_dir = root or event_cwd
+        if base_dir:
+            try:
+                rel = os.path.relpath(path, base_dir)
+                if rel != ".." and not rel.startswith(".." + os.sep):
+                    return rel
+            except ValueError:
+                pass
+        return path
+
+    rel_abs = _rel_or_raw(abs_file)
+    rel_real = _rel_or_raw(real_file)
+    abs_is_test = test_integrity.is_test_file(rel_abs) or test_integrity.is_test_config_file(rel_abs)
+    real_is_test = test_integrity.is_test_file(rel_real) or test_integrity.is_test_config_file(rel_real)
+    if not (abs_is_test or real_is_test):
         return None
 
     before_src = ""
-    if os.path.isfile(abs_file):
-        try:
-            with open(abs_file, encoding="utf-8", errors="replace") as f:
-                before_src = f.read()
-        except OSError:
-            before_src = ""
+    try:
+        with open(real_file, encoding="utf-8", errors="replace") as f:
+            before_src = f.read()
+    except FileNotFoundError:
+        before_src = ""
+    except OSError as exc:
+        return f"Test integrity guard cannot read '{file_path}': {exc}"
 
     if name == "write_file":
         content = args.get("Content") if "Content" in args else args.get("content", "")
@@ -145,8 +156,10 @@ def _evaluate_write_or_edit(name: str, args: dict, event_cwd: str | None) -> str
     else:
         after_src = _simulate_edit(before_src, args)
 
-    root = _resolve_root_for_file(abs_file, event_cwd)
-    findings = test_integrity.check_edit_intent(abs_file, before_src, after_src, root=root)
+    target_for_intent = real_file if real_is_test else abs_file
+    findings = test_integrity.check_edit_intent(target_for_intent, before_src, after_src, root=root)
+    if abs_is_test and real_is_test and rel_abs != rel_real:
+        findings.extend(test_integrity.check_edit_intent(abs_file, before_src, after_src, root=root))
     if not findings:
         return None
 
@@ -205,12 +218,13 @@ def evaluate_agy_pretool(event: dict) -> str | None:
         type_name = args.get("TypeName") or ""
         prompt = args.get("Prompt") or ""
         base_sha = event.get("baseSha") or ""
+        sub_cwd = _safe_dir(args.get("Cwd")) or _safe_dir(args.get("cwd")) or event_cwd or _safe_dir(os.getcwd()) or os.getcwd()
         agy_role_tracker.record_invoke(
             root_id,
             type_name,
             prompt,
             base_sha=base_sha if isinstance(base_sha, str) else "",
-            cwd=event_cwd or os.getcwd(),
+            cwd=sub_cwd,
         )
         return None
 
