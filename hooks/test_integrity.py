@@ -135,7 +135,7 @@ def is_test_config_file(rel_path: str) -> bool:
 def is_test_file(rel_path: str) -> bool:
     """Return True if ``rel_path`` is a test file in Python, JS/TS, Go, or Rust."""
     norm = _norm_rel(rel_path)
-    if not norm or is_test_config_file(norm):
+    if not norm or norm in _REPO_SOURCE_GUARD_PATHS or is_test_config_file(norm):
         return False
     parts = [p for p in norm.split("/") if p]
     if any(p in SKIP_WALK_DIRS for p in parts[:-1]):
@@ -1371,39 +1371,46 @@ def check_edit_intent(
     return findings
 
 
-def _is_verification_invocation(tokens: list[str]) -> tuple[bool, list[str]]:
-    """If ``tokens`` invokes ``verification.py``, return (True, inner_test_cmd_or_empty)."""
-    verif_idx = -1
+def _extract_verification_invocations(tokens: list[str]) -> tuple[bool, list[tuple[str | None, list[str]]]]:
+    """Return (is_verif, [(cmd_cwd, inner_test_cmd), ...]) across ``verification.py`` calls in ``tokens``."""
+    is_verif = False
+    test_invocations: list[tuple[str | None, list[str]]] = []
     for idx, tok in enumerate(tokens):
         base = tok.replace("\\", "/").rsplit("/", 1)[-1]
-        if base == "verification.py":
-            verif_idx = idx
-            break
-    if verif_idx < 0:
-        return False, []
+        if base != "verification.py":
+            continue
+        rest = tokens[idx + 1 :]
+        if not rest or rest[0] not in {"run", "finalize", "show"}:
+            continue
+        is_verif = True
+        if rest[0] != "run":
+            continue
 
-    rest = tokens[verif_idx + 1 :]
-    if not rest or rest[0] not in {"run", "finalize", "show"}:
-        return False, []
-    if rest[0] != "run":
-        return True, []
-
-    kind = "check"
-    inner: list[str] = []
-    i = 1
-    while i < len(rest):
-        if rest[i] == "--kind" and i + 1 < len(rest):
-            kind = rest[i + 1]
-            i += 2
-        elif rest[i].startswith("--kind="):
-            kind = rest[i].split("=", 1)[1]
-            i += 1
-        elif rest[i] == "--":
-            inner = rest[i + 1 :]
-            break
-        else:
-            i += 1
-    return True, (inner if kind == "test" else [])
+        kind = "check"
+        cmd_cwd: str | None = None
+        inner: list[str] = []
+        i = 1
+        while i < len(rest):
+            if rest[i] == "--kind" and i + 1 < len(rest):
+                kind = rest[i + 1]
+                i += 2
+            elif rest[i].startswith("--kind="):
+                kind = rest[i].split("=", 1)[1]
+                i += 1
+            elif rest[i] == "--cwd" and i + 1 < len(rest):
+                cmd_cwd = rest[i + 1]
+                i += 2
+            elif rest[i].startswith("--cwd="):
+                cmd_cwd = rest[i].split("=", 1)[1]
+                i += 1
+            elif rest[i] == "--":
+                inner = rest[i + 1 :]
+                break
+            else:
+                i += 1
+        if kind == "test" and inner:
+            test_invocations.append((cmd_cwd, inner))
+    return is_verif, test_invocations
 
 
 _SHELL_MUTATION_CMD_RE = re.compile(
@@ -1431,15 +1438,19 @@ def check_command_intent(command: str, root: str | None = None) -> str | None:
     except ValueError:
         tokens = command.split()
 
-    # Allow clean invocations of verification.py while validating inner `--kind test -- <cmd>`.
-    has_shell_meta = any(sym in command for sym in ("&&", "||", ";", "`", "$(", ">", ">>"))
-    is_verif, inner_test_cmd = _is_verification_invocation(tokens)
-    if is_verif and not has_shell_meta:
-        if inner_test_cmd and root and has_test_files(root):
-            res = validate_test_command(inner_test_cmd, root)
-            if not res["ok"]:
-                return str(res["reason"])
-        return None
+    # Validate inner `--kind test -- <cmd>` even when shell metacharacters are present;
+    # only short-circuit protected-path checks for clean single-command invocations.
+    has_shell_meta = any(sym in command for sym in ("&&", "||", "|", ";", "`", "$(", ">", ">>"))
+    is_verif, verif_test_cmds = _extract_verification_invocations(tokens)
+    if is_verif:
+        for cmd_cwd, inner_test_cmd in verif_test_cmds:
+            verif_root = cmd_cwd if (cmd_cwd and os.path.isdir(cmd_cwd)) else root
+            if inner_test_cmd and verif_root and has_test_files(verif_root):
+                res = validate_test_command(inner_test_cmd, verif_root)
+                if not res["ok"]:
+                    return str(res["reason"])
+        if not has_shell_meta:
+            return None
 
     prot = protected_path_reason(command, allow_repo_source=True)
     if prot:
@@ -1464,7 +1475,9 @@ _TRIVIAL_COMMANDS: frozenset[str] = frozenset(
     {"true", ":", "false", "echo", "printf", "pwd", "ls", "cat", "exit", "sleep", "yes", "test", "noop"}
 )
 _SHELL_NAMES: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "fish", "ksh", "eval"})
-_MASKING_RE = re.compile(r"(?:\|\|\s*(?:true|:|echo\b|exit\s+0)|;\s*(?:true|exit\s+0)\b|&&\s*true\b)")
+_MASKING_RE = re.compile(
+    r"(?:\|\|\s*(?:true\b|:|echo\b|exit\s+0\b)|;\s*(?:true\b|:|exit\s+0\b)|&&\s*(?:true\b|:)|(?<!\|)\|(?!\|)\s*(?:true\b|:|cat\b|echo\b|exit\s+0\b))"
+)
 _PY_BINS: frozenset[str] = frozenset({"python", "python3", "py"})
 _PYTEST_BAD_FLAGS: frozenset[str] = frozenset(
     {"-k", "--keyword", "--ignore", "--ignore-glob", "--deselect", "-m", "--co", "--collect-only", "--lf", "--last-failed"}

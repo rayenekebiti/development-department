@@ -111,6 +111,11 @@ def _evaluate_write_or_edit(name: str, args: dict, event_cwd: str | None) -> str
     prot_abs = test_integrity.protected_path_reason(abs_file, allow_repo_source=True)
     if prot_abs:
         return prot_abs
+    real_file = os.path.realpath(abs_file)
+    if real_file != abs_file:
+        prot_real = test_integrity.protected_path_reason(real_file, allow_repo_source=True)
+        if prot_real:
+            return prot_real
 
     rel_candidate = abs_file
     if event_cwd:
