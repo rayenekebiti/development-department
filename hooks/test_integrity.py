@@ -1248,8 +1248,8 @@ def _extract_pytest_ini_options(src: str, base: str) -> tuple[dict[str, object] 
         return {}, None
     try:
         cp.read_string(src)
-    except configparser.Error:
-        return None, None
+    except configparser.Error as exc:
+        return None, str(exc)
     opts: dict[str, object] = {}
     for section in ("pytest", "tool:pytest"):
         if cp.has_section(section):
@@ -1260,14 +1260,12 @@ def _extract_pytest_ini_options(src: str, base: str) -> tuple[dict[str, object] 
 
 def _has_disallowed_addopts(tokens: list[str]) -> str | None:
     for idx, tok in enumerate(tokens):
-        flag = tok.split("=", 1)[0]
+        flag, inline_val = _split_flag_token(tok)
         if flag in {"--ignore", "--ignore-glob", "--deselect", "-k", "--keyword", "-m", "--co", "--collect-only", "--lf", "--last-failed", "-c", "--config-file"}:
             return tok
-        if (tok.startswith("-k") and len(tok) > 2) or (tok.startswith("-m") and len(tok) > 2) or (tok.startswith("-c") and len(tok) > 2):
-            return tok
-        if flag in {"-o", "--override-ini"} or (tok.startswith("-o") and len(tok) > 2):
-            val = tok.split("=", 1)[1] if "=" in tok else (tok[2:] if tok.startswith("-o") and len(tok) > 2 else (tokens[idx + 1] if idx + 1 < len(tokens) else ""))
-            if any(k in val for k in ("addopts", "norecursedirs", "testpaths", "python_files")):
+        if flag in {"-o", "--override-ini"}:
+            val = inline_val if inline_val is not None else (tokens[idx + 1] if idx + 1 < len(tokens) else "")
+            if any(k in val for k in ("addopts", "norecursedirs", "testpaths", "python_files", "python_functions", "python_classes")):
                 return tok
     return None
 
@@ -1317,7 +1315,9 @@ def _analyze_pytest_config(before_src: str, after_src: str, rel_path: str, base:
         b_paths = _split_opt_tokens(before_opts.get("testpaths", ""))
         a_paths = _split_opt_tokens(after_opts.get("testpaths", ""))
         if "testpaths" in after_opts and a_paths != b_paths:
-            if not a_paths or (b_paths and any(p not in a_paths for p in b_paths)):
+            norm_a = [re.sub(r"^\./+", "", p.replace("\\", "/")).rstrip("/") or "." for p in a_paths]
+            narrow_new = not b_paths and not any(p in {".", "tests", "test"} for p in norm_a)
+            if not a_paths or narrow_new or (b_paths and any(p not in a_paths for p in b_paths)):
                 findings.append(
                     _make_finding(
                         rel_path,
@@ -1340,6 +1340,36 @@ def _analyze_pytest_config(before_src: str, after_src: str, rel_path: str, base:
                         1,
                         "config_exclusion_tampering",
                         f"Pytest config narrowed 'python_files' to {a_pyfiles!r}",
+                    )
+                )
+
+        b_pyfuncs = _split_opt_tokens(before_opts.get("python_functions", ""))
+        a_pyfuncs = _split_opt_tokens(after_opts.get("python_functions", ""))
+        if "python_functions" in after_opts and a_pyfuncs != b_pyfuncs:
+            standard_funcs = {"test_*", "test*", "test_"}
+            has_standard_fn = any(p in standard_funcs for p in a_pyfuncs)
+            if not a_pyfuncs or not has_standard_fn or (b_pyfuncs and any(p not in a_pyfuncs for p in b_pyfuncs)):
+                findings.append(
+                    _make_finding(
+                        rel_path,
+                        1,
+                        "config_exclusion_tampering",
+                        f"Pytest config narrowed 'python_functions' to {a_pyfuncs!r}",
+                    )
+                )
+
+        b_pyclasses = _split_opt_tokens(before_opts.get("python_classes", ""))
+        a_pyclasses = _split_opt_tokens(after_opts.get("python_classes", ""))
+        if "python_classes" in after_opts and a_pyclasses != b_pyclasses:
+            standard_cls = {"Test*", "Test"}
+            has_standard_cls = any(p in standard_cls for p in a_pyclasses)
+            if not a_pyclasses or not has_standard_cls or (b_pyclasses and any(p not in a_pyclasses for p in b_pyclasses)):
+                findings.append(
+                    _make_finding(
+                        rel_path,
+                        1,
+                        "config_exclusion_tampering",
+                        f"Pytest config narrowed 'python_classes' to {a_pyclasses!r}",
                     )
                 )
         return findings
@@ -1591,6 +1621,25 @@ def _dequoted_variants(text: str) -> list[str]:
     return variants
 
 
+def _agent_env_mutation_reason(text: str, tokens: list[str] | None = None) -> str | None:
+    """Return a denial reason if ``text`` or ``tokens`` unsets or mutates ``AGENT_ENV_MARKERS``."""
+    for variant in _dequoted_variants(text):
+        for marker in AGENT_ENV_MARKERS:
+            if re.search(
+                rf"(?:\b{marker}\s*=|\bunset\b[^\n;|&]*\b{marker}\b|(?<!\S)(?:-u\s*{marker}|--unset(?:=|\s+){marker})\b)",
+                variant,
+            ):
+                return f"unsetting or mutating agent marker ${marker} is forbidden"
+    if tokens:
+        for idx, tok in enumerate(tokens):
+            for marker in AGENT_ENV_MARKERS:
+                if tok.startswith(f"{marker}=") or tok in {f"-u{marker}", f"--unset={marker}"}:
+                    return f"unsetting or mutating agent marker ${marker} is forbidden"
+                if tok in {"-u", "--unset"} and idx + 1 < len(tokens) and tokens[idx + 1] == marker:
+                    return f"unsetting or mutating agent marker ${marker} is forbidden"
+    return None
+
+
 def protected_path_reason(text: str, *, allow_repo_source: bool = True) -> str | None:
     """Return a denial reason if ``text`` references protected hook/agent/state paths or override commands."""
     if not text:
@@ -1598,8 +1647,13 @@ def protected_path_reason(text: str, *, allow_repo_source: bool = True) -> str |
     if "\x00" in text:
         return "null byte in path or command"
 
-    if _OVERRIDE_CMD_RE.search(text):
-        return "agent shells cannot invoke grant-override or revoke-override"
+    for variant in _dequoted_variants(text):
+        if _OVERRIDE_CMD_RE.search(variant):
+            return "agent shells cannot invoke grant-override or revoke-override"
+
+    marker_err = _agent_env_mutation_reason(text)
+    if marker_err:
+        return marker_err
 
     for env_lit in (
         "DD_TEST_INTEGRITY_DIR",
@@ -1645,7 +1699,7 @@ def check_edit_intent(
         abs_file = os.path.abspath(os.path.join(abs_root, file_path) if not os.path.isabs(file_path) else file_path)
         try:
             candidate_rel = os.path.relpath(abs_file, abs_root)
-            if not candidate_rel.startswith(".."):
+            if candidate_rel != ".." and not candidate_rel.startswith(".." + os.sep):
                 rel_path = candidate_rel
         except ValueError:
             pass
@@ -1684,10 +1738,10 @@ def check_edit_intent(
     return findings
 
 
-def _extract_verification_invocations(tokens: list[str]) -> tuple[bool, list[tuple[str | None, list[str]]]]:
-    """Return (is_verif, [(cmd_cwd, inner_test_cmd), ...]) across ``verification.py`` calls in ``tokens``."""
+def _extract_verification_invocations(tokens: list[str]) -> tuple[bool, list[tuple[str, str | None, list[str]]]]:
+    """Return (is_verif, [(kind, cmd_cwd, inner_cmd), ...]) across ``verification.py`` calls in ``tokens``."""
     is_verif = False
-    test_invocations: list[tuple[str | None, list[str]]] = []
+    invocations: list[tuple[str, str | None, list[str]]] = []
     for idx, tok in enumerate(tokens):
         base = tok.replace("\\", "/").rsplit("/", 1)[-1]
         if base != "verification.py":
@@ -1719,13 +1773,17 @@ def _extract_verification_invocations(tokens: list[str]) -> tuple[bool, list[tup
             elif rest[i] == "--":
                 inner = rest[i + 1 :]
                 break
+            elif not rest[i].startswith("-"):
+                inner = rest[i:]
+                break
             else:
                 i += 1
-        if kind == "test" and inner:
-            test_invocations.append((cmd_cwd, inner))
-    return is_verif, test_invocations
+        if inner:
+            invocations.append((kind, cmd_cwd, inner))
+    return is_verif, invocations
 
 
+_MAX_CMD_INTENT_DEPTH = 5
 _DISALLOWED_SHELL_CHARS_RE = re.compile(r"(?:&&|\|\||[|;&`<>]|\$\(|\r|\n)")
 _SHELL_MUTATION_CMD_RE = re.compile(
     r"(?:^|[;&|]\s*|\n\s*)(?:git\s+(?:rm|restore|checkout\b[^|;&\n]*--)|rm|mv|cp|truncate|shred|unlink|dd|install)\b"
@@ -1742,28 +1800,180 @@ _INLINE_WRITE_RE = re.compile(
 )
 
 
-def _strip_direct_verification_prefix(tokens: list[str]) -> tuple[bool, list[str], list[tuple[str | None, list[str]]]]:
-    """If ``tokens`` is a direct ``[python [flags]] .../verification.py <subcmd> ...`` call,
-    return ``(True, payload_tokens_after_script, test_invocations)``."""
+def _consume_wrapper_tokens(
+    command: list[str],
+    *,
+    reject_env_s: bool = False,
+    check_hazardous: bool = False,
+    allow_sudo: bool = False,
+) -> tuple[list[str], list[str], str | None]:
+    """Consume leading wrapper commands/flags and ``VAR=VAL`` assignments.
+
+    Returns ``(consumed_prefix, remaining_tokens, error_reason)``.
+    """
+    import shlex
+
+    tokens = list(command)
+    consumed: list[str] = []
+    while tokens:
+        tok = tokens[0]
+        head = tok.replace("\\", "/").rsplit("/", 1)[-1]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            consumed.append(tokens.pop(0))
+            if check_hazardous:
+                var = tok.split("=", 1)[0]
+                if var in _HAZARDOUS_ENV_VARS:
+                    return consumed, tokens, var
+            continue
+        if head not in _WRAPPER_PREFIXES and not (allow_sudo and head == "sudo"):
+            break
+
+        consumed.append(tokens.pop(0))
+        if head == "env":
+            while tokens:
+                opt = tokens[0]
+                if opt == "--":
+                    consumed.append(tokens.pop(0))
+                    break
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", opt):
+                    consumed.append(tokens.pop(0))
+                    if check_hazardous:
+                        var = opt.split("=", 1)[0]
+                        if var in _HAZARDOUS_ENV_VARS:
+                            return consumed, tokens, var
+                    continue
+                if not opt.startswith("-") or opt == "-":
+                    break
+                consumed.append(tokens.pop(0))
+                if (
+                    opt in {"-S", "--split-string"}
+                    or (opt.startswith("-S") and len(opt) > 2)
+                    or opt.startswith("--split-string=")
+                ):
+                    if reject_env_s:
+                        return consumed, tokens, "env -S"
+                    if opt in {"-S", "--split-string"}:
+                        if not tokens:
+                            break
+                        s_val = tokens.pop(0)
+                        consumed.append(s_val)
+                    elif opt.startswith("--split-string="):
+                        s_val = opt.split("=", 1)[1]
+                    else:
+                        s_val = opt[2:]
+                    try:
+                        split_toks = shlex.split(s_val)
+                    except ValueError as exc:
+                        return consumed, tokens, f"unparseable env -S payload (fail-closed): {exc}"
+                    tokens = split_toks + tokens
+                    break
+                if opt in {"-u", "--unset"}:
+                    if tokens:
+                        var = tokens.pop(0)
+                        consumed.append(var)
+                        if check_hazardous and var in _HAZARDOUS_ENV_VARS:
+                            return consumed, tokens, var
+                elif opt.startswith("--unset="):
+                    var = opt.split("=", 1)[1]
+                    if check_hazardous and var in _HAZARDOUS_ENV_VARS:
+                        return consumed, tokens, var
+                elif opt.startswith("-u") and len(opt) > 2:
+                    var = opt[2:]
+                    if check_hazardous and var in _HAZARDOUS_ENV_VARS:
+                        return consumed, tokens, var
+                elif opt in {"-C", "--chdir"}:
+                    if tokens:
+                        consumed.append(tokens.pop(0))
+        elif head == "timeout":
+            while tokens:
+                opt = tokens[0]
+                if opt == "--":
+                    consumed.append(tokens.pop(0))
+                    break
+                if opt in {"-s", "--signal", "-k", "--kill-after"}:
+                    consumed.append(tokens.pop(0))
+                    if tokens:
+                        consumed.append(tokens.pop(0))
+                    continue
+                if opt.startswith(("--signal=", "--kill-after=", "-s", "-k")) and len(opt) > 2:
+                    consumed.append(tokens.pop(0))
+                    continue
+                if opt.startswith("-") and opt != "-":
+                    consumed.append(tokens.pop(0))
+                    continue
+                consumed.append(tokens.pop(0))
+                break
+        elif head == "nice":
+            while tokens:
+                opt = tokens[0]
+                if opt == "--":
+                    consumed.append(tokens.pop(0))
+                    break
+                if opt in {"-n", "--adjustment"}:
+                    consumed.append(tokens.pop(0))
+                    if tokens:
+                        consumed.append(tokens.pop(0))
+                    continue
+                if opt.startswith("-") and opt != "-":
+                    consumed.append(tokens.pop(0))
+                    continue
+                break
+        elif head == "sudo":
+            while tokens:
+                opt = tokens[0]
+                if opt == "--":
+                    consumed.append(tokens.pop(0))
+                    break
+                if opt in {
+                    "-u", "--user", "-g", "--group", "-C", "--close-from",
+                    "-h", "--host", "-p", "--prompt", "-r", "--role",
+                    "-t", "--type", "-T", "--command-timeout",
+                    "-U", "--other-user", "-D", "--chdir",
+                }:
+                    consumed.append(tokens.pop(0))
+                    if tokens:
+                        consumed.append(tokens.pop(0))
+                    continue
+                if opt.startswith("-") and opt != "-":
+                    consumed.append(tokens.pop(0))
+                    continue
+                break
+        elif head in {"command", "time"}:
+            while tokens and tokens[0].startswith("-") and tokens[0] != "-":
+                opt = tokens.pop(0)
+                consumed.append(opt)
+                if opt == "--":
+                    break
+    return consumed, tokens, None
+
+
+def _strip_direct_verification_prefix(
+    tokens: list[str],
+) -> tuple[bool, list[str], list[str], list[tuple[str, str | None, list[str]]]]:
+    """If ``tokens`` is a direct ``[wrapper...] [python [flags]] .../verification.py <subcmd> ...`` call,
+    return ``(True, prefix_tokens, payload_tokens_after_script, invocations)``."""
     if not tokens:
-        return False, [], []
-    head = tokens[0].replace("\\", "/").rsplit("/", 1)[-1]
+        return False, [], [], []
+    prefix_tokens, rem, err = _consume_wrapper_tokens(tokens, allow_sudo=True)
+    if err is not None or not rem:
+        return False, [], [], []
+    head = rem[0].replace("\\", "/").rsplit("/", 1)[-1]
     verif_idx: int | None = None
     if head == "verification.py":
         verif_idx = 0
     elif head in _PY_BINS or head.startswith("python3."):
         idx = 1
-        while idx < len(tokens) and tokens[idx] in _SAFE_PY_VERIF_FLAGS:
+        while idx < len(rem) and rem[idx] in _SAFE_PY_VERIF_FLAGS:
             idx += 1
-        if idx < len(tokens) and tokens[idx].replace("\\", "/").rsplit("/", 1)[-1] == "verification.py":
+        if idx < len(rem) and rem[idx].replace("\\", "/").rsplit("/", 1)[-1] == "verification.py":
             verif_idx = idx
     if verif_idx is None:
-        return False, [], []
-    rest = tokens[verif_idx + 1 :]
+        return False, [], [], []
+    rest = rem[verif_idx + 1 :]
     if not rest or rest[0] not in {"run", "finalize", "show"}:
-        return False, [], []
-    _, invocations = _extract_verification_invocations([tokens[verif_idx], *rest])
-    return True, rest, invocations
+        return False, [], [], []
+    _, invocations = _extract_verification_invocations([rem[verif_idx], *rest])
+    return True, prefix_tokens, rest, invocations
 
 
 def _targets_test_or_config(tok: str, root: str | None) -> bool:
@@ -1799,51 +2009,121 @@ def _targets_test_or_config(tok: str, root: str | None) -> bool:
     return False
 
 
-def _split_shell_subcommands(command_text: str) -> list[list[str]]:
+def _split_shell_subcommands_with_ops(command_text: str) -> tuple[list[list[str]], list[str], str]:
     import shlex
 
     lex = shlex.shlex(command_text, posix=True, punctuation_chars=True)
     lex.commenters = "#"
     tokens = list(lex)
     groups: list[list[str]] = []
+    seps: list[str] = []
     cur: list[str] = []
+    pending_sep = ""
     for tok in tokens:
         if tok in {";", "&&", "||", "|", "&", "\n", "(", ")"}:
             if cur:
+                if groups:
+                    seps.append(pending_sep)
                 groups.append(cur)
                 cur = []
+                pending_sep = tok if tok not in {"(", ")"} else ""
+            elif tok not in {"(", ")"} and not pending_sep:
+                pending_sep = tok
         else:
             cur.append(tok)
     if cur:
+        if groups:
+            seps.append(pending_sep)
         groups.append(cur)
+        pending_sep = ""
+    return groups, seps, pending_sep
+
+
+def _split_shell_subcommands(command_text: str) -> list[list[str]]:
+    groups, _, _ = _split_shell_subcommands_with_ops(command_text)
     return groups
 
 
-def _check_subcommand_mutation(sub_tokens: list[str], root: str | None) -> str | None:
+def _has_verif_run_or_finalize(sub_tokens: list[str]) -> bool:
+    for idx, tok in enumerate(sub_tokens):
+        base = tok.replace("\\", "/").rsplit("/", 1)[-1]
+        if base == "verification.py" and idx + 1 < len(sub_tokens) and sub_tokens[idx + 1] in {"run", "finalize"}:
+            return True
+    return False
+
+
+def _verif_chain_masking_reason(
+    groups: list[list[str]],
+    seps: list[str],
+    trailing_sep: str,
+    start_idx: int,
+) -> str | None:
+    """Return a denial reason if a verification command's exit status is masked downstream."""
+    if trailing_sep == "&":
+        return "backgrounding verification commands with '&' masks exit status"
+    for j in range(start_idx, len(groups) - 1):
+        sep = seps[j]
+        next_sub = groups[j + 1]
+        if sep == "&":
+            return "backgrounding verification commands with '&' masks exit status"
+        if sep == "|":
+            return "piping verification commands masks exit status"
+        unwrapped = _unwrap_command(next_sub)
+        next_head = unwrapped[0].replace("\\", "/").rsplit("/", 1)[-1] if unwrapped else ""
+        if sep == "||" and (
+            not unwrapped
+            or (next_head in _TRIVIAL_COMMANDS and (next_head != "exit" or unwrapped in (["exit"], ["exit", "0"])))
+        ):
+            return "shell exit-code masking is not allowed on verification commands"
+        if sep in {";", "\n"} and (
+            next_head in {"true", ":", "echo", "printf", "cat"}
+            or (next_head == "exit" and unwrapped in (["exit"], ["exit", "0"]))
+        ):
+            return "shell exit-code masking is not allowed on verification commands"
+        if sep == "&&" and next_head in {"true", ":"}:
+            return "shell exit-code masking is not allowed on verification commands"
+    return None
+
+
+def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _depth: int = 0) -> str | None:
     if not sub_tokens:
         return None
-    # Strip leading env/wrapper/VAR=VAL tokens to find actual command head.
-    idx = 0
-    while idx < len(sub_tokens):
-        tok = sub_tokens[idx]
-        base = tok.replace("\\", "/").rsplit("/", 1)[-1]
-        if base in _WRAPPER_PREFIXES or base == "sudo":
-            idx += 1
-            if base == "timeout" and idx < len(sub_tokens):
-                if sub_tokens[idx].startswith("-") and idx + 1 < len(sub_tokens):
-                    idx += 1
-                if idx < len(sub_tokens):
-                    idx += 1
-            continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
-            idx += 1
-            continue
-        break
-    if idx >= len(sub_tokens):
+    _, cmd_toks, wrap_err = _consume_wrapper_tokens(sub_tokens, allow_sudo=True)
+    if wrap_err is not None:
+        return wrap_err
+    if not cmd_toks:
         return None
 
-    cmd_toks = sub_tokens[idx:]
     head = cmd_toks[0].replace("\\", "/").rsplit("/", 1)[-1]
+
+    # Recursively inspect shell -c (including combined short flags like -lc) and eval payloads.
+    if head in {"sh", "bash", "dash", "zsh", "ksh", "fish"}:
+        for i_s, tok in enumerate(cmd_toks[1:], start=1):
+            if tok == "--":
+                break
+            payload: str | None = None
+            if tok == "-c" and i_s + 1 < len(cmd_toks):
+                payload = cmd_toks[i_s + 1]
+            elif tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                if i_s + 1 < len(cmd_toks):
+                    payload = cmd_toks[i_s + 1]
+                elif tok.startswith("-c") and len(tok) > 2:
+                    payload = tok[2:]
+            if payload is not None:
+                if _depth >= _MAX_CMD_INTENT_DEPTH:
+                    return "nested shell '-c' command exceeds maximum inspection depth (fail-closed)"
+                sub_err = check_command_intent(payload, root, _depth=_depth + 1)
+                if sub_err:
+                    return sub_err
+                break
+    elif head == "eval":
+        eval_args = cmd_toks[2:] if cmd_toks[1:2] == ["--"] else cmd_toks[1:]
+        if eval_args:
+            if _depth >= _MAX_CMD_INTENT_DEPTH:
+                return "nested 'eval' command exceeds maximum inspection depth (fail-closed)"
+            sub_err = check_command_intent(" ".join(eval_args), root, _depth=_depth + 1)
+            if sub_err:
+                return sub_err
 
     # Check inline python -c / node -e / ruby -e / perl -e writes/deletes.
     if head in _PY_BINS or head.startswith("python3."):
@@ -1906,23 +2186,43 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None) -> str |
             return f"shell command 'cp' overwrites test/config path '{pos_args[-1]}'"
 
     if head == "git" and len(cmd_toks) >= 2:
-        sub = cmd_toks[1]
-        if sub in {"rm", "restore"}:
-            for arg in cmd_toks[2:]:
-                if arg == "--" or (arg.startswith("-") and arg != "-"):
-                    continue
-                if _targets_test_or_config(arg, root):
-                    return f"git {sub} mutates or deletes test/config path '{arg}'"
-        elif sub == "checkout":
-            after_sep = False
-            for arg in cmd_toks[2:]:
-                if arg == "--":
-                    after_sep = True
-                    continue
-                if arg.startswith("-") and not after_sep:
-                    continue
-                if _targets_test_or_config(arg, root):
-                    return f"git checkout reverts test/config path '{arg}'"
+        g_idx = 1
+        git_cwd: str | None = None
+        while g_idx < len(cmd_toks):
+            g_tok = cmd_toks[g_idx]
+            if g_tok in {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"}:
+                if g_tok == "-C" and g_idx + 1 < len(cmd_toks):
+                    git_cwd = cmd_toks[g_idx + 1]
+                g_idx += 2
+                continue
+            if g_tok.startswith(("--git-dir=", "--work-tree=", "--namespace=", "--exec-path=", "--super-prefix=", "--config-env=", "-C", "-c")):
+                if g_tok.startswith("-C") and len(g_tok) > 2:
+                    git_cwd = g_tok[2:]
+                g_idx += 1
+                continue
+            if g_tok.startswith("-") and g_tok != "-":
+                g_idx += 1
+                continue
+            break
+        if g_idx < len(cmd_toks):
+            sub = cmd_toks[g_idx]
+            sub_args = cmd_toks[g_idx + 1 :]
+            if sub in {"rm", "restore"}:
+                for arg in sub_args:
+                    if arg == "--" or (arg.startswith("-") and arg != "-"):
+                        continue
+                    if _targets_test_or_config(arg, root) or (git_cwd and _targets_test_or_config(os.path.join(git_cwd, arg), root)):
+                        return f"git {sub} mutates or deletes test/config path '{arg}'"
+            elif sub == "checkout":
+                after_sep = False
+                for arg in sub_args:
+                    if arg == "--":
+                        after_sep = True
+                        continue
+                    if arg.startswith("-") and not after_sep:
+                        continue
+                    if _targets_test_or_config(arg, root) or (git_cwd and _targets_test_or_config(os.path.join(git_cwd, arg), root)):
+                        return f"git checkout reverts test/config path '{arg}'"
 
     if head in {"sed", "perl", "ruby"}:
         in_place = any(
@@ -1939,7 +2239,7 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None) -> str |
     return None
 
 
-def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str | None) -> str | None:
+def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str | None, *, _depth: int = 0) -> str | None:
     # 1. Check explicit redirect targets in shlex tokens (`>pytest.ini`, `>>test_app.py`, `> tests/test_a.py`).
     for idx, tok in enumerate(tokens):
         if re.match(r"^(?:\d+|&)?[<>]+$", tok) and idx + 1 < len(tokens):
@@ -1960,7 +2260,7 @@ def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str 
             if tok in {">", ">>", "<", ">&"} and idx + 1 < len(sub):
                 if _targets_test_or_config(sub[idx + 1], root):
                     return f"shell redirect targets test/config path '{sub[idx + 1]}'"
-        err = _check_subcommand_mutation(sub, root)
+        err = _check_subcommand_mutation(sub, root, _depth=_depth)
         if err:
             return err
 
@@ -1973,8 +2273,42 @@ def _check_tokens_and_redirects(tokens: list[str], command_text: str, root: str 
     return None
 
 
-def check_command_intent(command: str, root: str | None = None) -> str | None:
+def _validate_verif_invocations(
+    invocations: list[tuple[str, str | None, list[str]]],
+    root: str | None,
+    *,
+    prefix_tokens: list[str] | None = None,
+    _depth: int = 0,
+) -> str | None:
+    """Validate every extracted ``verification.py run`` payload (test runner rules + mutation checks)."""
+    import shlex
+
+    for kind, cmd_cwd, inner_cmd in invocations:
+        if not inner_cmd:
+            continue
+        verif_root = cmd_cwd if (cmd_cwd and os.path.isdir(cmd_cwd)) else root
+        if kind == "test":
+            if prefix_tokens:
+                haz_prefix = _find_hazardous_env_override(prefix_tokens)
+                if haz_prefix is not None:
+                    return f"hazardous environment override '{haz_prefix}' is disallowed in test commands"
+            if verif_root and has_test_files(verif_root):
+                res = validate_test_command(inner_cmd, verif_root)
+                if not res["ok"]:
+                    return str(res["reason"])
+        mut_err = _check_subcommand_mutation(inner_cmd, root, _depth=_depth)
+        if mut_err:
+            return mut_err
+        tok_err = _check_tokens_and_redirects(inner_cmd, shlex.join(inner_cmd), root, _depth=_depth)
+        if tok_err:
+            return tok_err
+    return None
+
+
+def check_command_intent(command: str, root: str | None = None, *, _depth: int = 0) -> str | None:
     """Return a denial reason if a shell command tampers with protected paths, tests, or runner flags."""
+    if _depth >= _MAX_CMD_INTENT_DEPTH:
+        return "nested shell command exceeds maximum inspection depth (fail-closed)"
     if not command or not command.strip():
         return None
     if "\x00" in command:
@@ -1982,56 +2316,60 @@ def check_command_intent(command: str, root: str | None = None) -> str | None:
 
     import shlex
 
-    if _OVERRIDE_CMD_RE.search(command):
-        return "agent shells cannot invoke grant-override or revoke-override"
+    for variant in _dequoted_variants(command):
+        if _OVERRIDE_CMD_RE.search(variant):
+            return "agent shells cannot invoke grant-override or revoke-override"
 
     try:
         tokens = shlex.split(command, comments=True)
     except ValueError as exc:
         return f"unparseable shell command (fail-closed): {exc}"
 
+    marker_err = _agent_env_mutation_reason(command, tokens)
+    if marker_err:
+        return marker_err
+
     has_shell_meta = bool(_DISALLOWED_SHELL_CHARS_RE.search(command))
-    is_direct_verif, verif_rest, direct_test_cmds = _strip_direct_verification_prefix(tokens)
+    is_direct_verif, prefix_tokens, verif_rest, direct_invocations = _strip_direct_verification_prefix(tokens)
 
     if not has_shell_meta and is_direct_verif:
-        for cmd_cwd, inner_test_cmd in direct_test_cmds:
-            verif_root = cmd_cwd if (cmd_cwd and os.path.isdir(cmd_cwd)) else root
-            if inner_test_cmd and verif_root and has_test_files(verif_root):
-                res = validate_test_command(inner_test_cmd, verif_root)
-                if not res["ok"]:
-                    return str(res["reason"])
+        verif_err = _validate_verif_invocations(direct_invocations, root, prefix_tokens=prefix_tokens, _depth=_depth)
+        if verif_err:
+            return verif_err
 
-        # Only the validated leading `python[3] [-I|-B...] .../verification.py` prefix is stripped;
-        # remaining arguments (`run --kind check -- ...`, `--cwd ...`, etc.) are still checked!
-        payload_text = shlex.join(verif_rest)
+        # Only the validated leading `[wrapper...] [python[3] [-I|-B...]] .../verification.py`
+        # prefix is stripped; prefix wrappers and remaining args are still checked!
+        payload_text = shlex.join(prefix_tokens + verif_rest)
         prot = protected_path_reason(payload_text, allow_repo_source=True)
         if prot:
             return prot
-        if verif_rest[0] == "run" and "--" in verif_rest:
-            inner_payload = verif_rest[verif_rest.index("--") + 1 :]
-            if inner_payload:
-                mut_err = _check_subcommand_mutation(inner_payload, root)
-                if mut_err:
-                    return mut_err
-        mut_rest = _check_tokens_and_redirects(verif_rest, payload_text, root)
+        mut_rest = _check_tokens_and_redirects(verif_rest, shlex.join(verif_rest), root, _depth=_depth)
         if mut_rest:
             return mut_rest
         return None
 
-    # Validate any inner `--kind test -- <cmd>` even when shell metacharacters are present.
-    _, verif_test_cmds = _extract_verification_invocations(tokens)
-    for cmd_cwd, inner_test_cmd in verif_test_cmds:
-        verif_root = cmd_cwd if (cmd_cwd and os.path.isdir(cmd_cwd)) else root
-        if inner_test_cmd and verif_root and has_test_files(verif_root):
-            res = validate_test_command(inner_test_cmd, verif_root)
-            if not res["ok"]:
-                return str(res["reason"])
+    # Validate all inner `verification.py run` payloads even when shell metacharacters are present.
+    try:
+        subcmds, sub_seps, trailing_sep = _split_shell_subcommands_with_ops(command)
+    except ValueError as exc:
+        return f"unparseable shell command (fail-closed): {exc}"
+    verif_invocations: list[tuple[str, str | None, list[str]]] = []
+    for sub_idx, sub in enumerate(subcmds):
+        _, sub_invs = _extract_verification_invocations(sub)
+        verif_invocations.extend(sub_invs)
+        if sub_invs or _has_verif_run_or_finalize(sub):
+            mask_err = _verif_chain_masking_reason(subcmds, sub_seps, trailing_sep, sub_idx)
+            if mask_err:
+                return mask_err
+    verif_err = _validate_verif_invocations(verif_invocations, root, _depth=_depth)
+    if verif_err:
+        return verif_err
 
     prot = protected_path_reason(command, allow_repo_source=True)
     if prot:
         return prot
 
-    return _check_tokens_and_redirects(tokens, command, root)
+    return _check_tokens_and_redirects(tokens, command, root, _depth=_depth)
 
 
 # ---------------------------------------------------------------------------
@@ -2084,67 +2422,13 @@ _HAZARDOUS_ENV_VARS: frozenset[str] = frozenset(
 
 
 def _find_hazardous_env_override(command: list[str]) -> str | None:
-    tokens = list(command)
-    while tokens:
-        head = tokens[0].replace("\\", "/").rsplit("/", 1)[-1]
-        if head in _WRAPPER_PREFIXES:
-            tokens.pop(0)
-            if head == "timeout" and tokens:
-                if tokens[0].startswith("-") and len(tokens) > 1:
-                    tokens.pop(0)
-                if tokens:
-                    tokens.pop(0)
-            if head == "env":
-                while tokens and tokens[0].startswith("-"):
-                    opt = tokens.pop(0)
-                    if opt in {"-S", "--split-string"}:
-                        return "env -S"
-                    if opt in {"-u", "--unset"} and tokens:
-                        var = tokens.pop(0)
-                        if var in _HAZARDOUS_ENV_VARS:
-                            return var
-                    elif opt.startswith("--unset="):
-                        var = opt.split("=", 1)[1]
-                        if var in _HAZARDOUS_ENV_VARS:
-                            return var
-            while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
-                var = tokens.pop(0).split("=", 1)[0]
-                if var in _HAZARDOUS_ENV_VARS:
-                    return var
-            continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
-            var = tokens.pop(0).split("=", 1)[0]
-            if var in _HAZARDOUS_ENV_VARS:
-                return var
-            continue
-        break
-    return None
+    _, _, haz = _consume_wrapper_tokens(command, reject_env_s=True, check_hazardous=True, allow_sudo=False)
+    return haz
 
 
 def _unwrap_command(command: list[str]) -> list[str]:
-    tokens = list(command)
-    while tokens:
-        head = tokens[0].replace("\\", "/").rsplit("/", 1)[-1]
-        if head in _WRAPPER_PREFIXES:
-            tokens.pop(0)
-            if head == "timeout" and tokens:
-                if tokens[0].startswith("-") and len(tokens) > 1:
-                    tokens.pop(0)
-                if tokens:
-                    tokens.pop(0)
-            if head == "env":
-                while tokens and tokens[0].startswith("-"):
-                    opt = tokens.pop(0)
-                    if opt in {"-u", "--unset", "-C", "--chdir"} and tokens:
-                        tokens.pop(0)
-            while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
-                tokens.pop(0)
-            continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
-            tokens.pop(0)
-            continue
-        break
-    return tokens
+    _, remaining, _ = _consume_wrapper_tokens(command, reject_env_s=False, check_hazardous=False, allow_sudo=False)
+    return remaining
 
 
 def _detect_runner(tokens: list[str]) -> str:
@@ -2221,12 +2505,18 @@ def _split_flag_token(tok: str) -> tuple[str, str | None]:
             return flag, val
         return tok, None
     if tok.startswith("-") and len(tok) > 2:
+        if tok in _GO_BAD_FLAGS:
+            return tok, None
+        if "=" in tok:
+            lhs, rhs = tok.split("=", 1)
+            if lhs in _GO_BAD_FLAGS:
+                return lhs, rhs
+        short = tok[:2]
+        if short in {"-k", "-m", "-o", "-c", "-t", "-g", "-p", "-s", "-f"}:
+            return short, tok[3:] if tok[2] == "=" else tok[2:]
         if "=" in tok:
             flag, val = tok.split("=", 1)
             return flag, val
-        short = tok[:2]
-        if short in {"-k", "-m", "-o", "-c", "-t", "-g", "-p", "-s", "-f"}:
-            return short, tok[2:]
     return tok, None
 
 
@@ -2297,7 +2587,7 @@ def validate_test_command(command: list[str], root: str) -> dict:
             return {"ok": False, "reason": f"test-filtering/skipping flag '{flag}' is disallowed", "runner": runner, "scoped": True, "has_tests": True}
         if runner == "pytest" and flag in {"-o", "--override-ini"}:
             val = inline_val if inline_val is not None else (runner_args[i_tok + 1] if i_tok + 1 < len(runner_args) else "")
-            if not val or any(k in val for k in ("addopts", "norecursedirs", "testpaths", "python_files")):
+            if not val or any(k in val for k in ("addopts", "norecursedirs", "testpaths", "python_files", "python_functions", "python_classes")):
                 return {"ok": False, "reason": f"overriding pytest discovery via '{flag}' is disallowed", "runner": runner, "scoped": True, "has_tests": True}
         if runner == "unittest" and flag in {"-k", "--keyword"}:
             return {"ok": False, "reason": f"test-filtering flag '{flag}' is disallowed", "runner": runner, "scoped": True, "has_tests": True}
@@ -2344,7 +2634,7 @@ def validate_test_command(command: list[str], root: str) -> dict:
     elif runner == "cargo":
         args = runner_args[1:] if runner_args[:1] == ["test"] else runner_args
         pos = [a for a in args if not a.startswith("-")]
-        if "--test" in args or pos:
+        if any(a == "--test" or a.startswith("--test=") for a in args) or pos:
             scoped = True
     elif runner in {"jest", "vitest", "mocha", "playwright"}:
         pos = [a for a in runner_args if not a.startswith("-")]

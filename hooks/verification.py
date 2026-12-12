@@ -336,6 +336,25 @@ def finalize(ids, cwd, require_ci, base_sha=None):
     else:
         checks = validate_checks(ids, current, require_full_suite=True)
         ci = None
+    if base_sha is not None:
+        try:
+            baseline_default = test_integrity.resolve_base_sha(current["root"], explicit_base=None)
+            resolved_explicit = test_integrity.resolve_base_sha(current["root"], explicit_base=base_sha)
+        except test_integrity.TestIntegrityError as exc:
+            raise VerificationError(str(exc)) from exc
+        if resolved_explicit != baseline_default:
+            is_newer = git(
+                current["root"],
+                "merge-base",
+                "--is-ancestor",
+                baseline_default,
+                resolved_explicit,
+                check=False,
+            )
+            if is_newer.returncode == 0:
+                raise VerificationError(
+                    f"--base {resolved_explicit[:12]} skips commits since baseline {baseline_default[:12]}"
+                )
     diff_report = test_integrity.check_diff(current["root"], base_sha=base_sha)
     if not diff_report.get("ok"):
         raise VerificationError(format_integrity_error(diff_report))

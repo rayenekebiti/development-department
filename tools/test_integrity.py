@@ -11,6 +11,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shlex
 import sys
 from typing import Any
 
@@ -134,7 +135,7 @@ def _cmd_inspect_command(core: Any, args: argparse.Namespace) -> int:
         )
         return 2
 
-    intent_reason = core.check_command_intent(" ".join(command), project_abs)
+    intent_reason = core.check_command_intent(shlex.join(command), project_abs)
     res = core.validate_test_command(command, project_abs)
 
     if intent_reason is not None:

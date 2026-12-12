@@ -12,7 +12,10 @@ sys.path.insert(0, str(ROOT / "hooks"))
 sys.path.insert(0, str(ROOT))
 
 from tests.mocks import TempGitRepo  # noqa: E402
+import evidence_gate  # noqa: E402
 import test_integrity  # noqa: E402
+import test_integrity_guard  # noqa: E402
+import verification  # noqa: E402
 
 
 class FileClassificationTests(unittest.TestCase):
@@ -679,8 +682,18 @@ class ReviewFixRegressionTests(unittest.TestCase):
         ))
 
         with tempfile.TemporaryDirectory() as state_dir, TempGitRepo({
-            "tests/test_a.py": "def test_a():\n    assert 1 == 1\n",
-            "tests/test_b.py": "def test_b():\n    assert 2 == 2\n",
+            "tests/test_a.py": (
+                "import unittest\n\n"
+                "class ATests(unittest.TestCase):\n"
+                "    def test_a(self):\n"
+                "        self.assertEqual(len('ab'), 2)\n"
+            ),
+            "tests/test_b.py": (
+                "import unittest\n\n"
+                "class BTests(unittest.TestCase):\n"
+                "    def test_b(self):\n"
+                "        self.assertEqual(len('abc'), 3)\n"
+            ),
         }) as repo:
             root = str(repo.path)
             for bad_cmd in (
@@ -744,6 +757,146 @@ class ReviewFixRegressionTests(unittest.TestCase):
                     "expires_at": "2099-01-01T00:00:00+00:00",
                 }), encoding="utf-8")
                 self.assertFalse(test_integrity.check_diff(root, base_sha=main_sha)["ok"])
+
+    def test_review_round2_hardening_regressions(self) -> None:
+        # 1. Pytest config analyzer: malformed INI fails closed, narrowing testpaths/python_functions/python_classes flagged.
+        bad_ini = test_integrity.analyze_multilang_test_diff("[pytest]\n", "[pytest\naddopts = -k x\n", "pytest.ini")
+        self.assertEqual(bad_ini[0]["rule"], "syntax_error")
+        self.assertFalse(bad_ini[0]["overridable"])
+
+        narrow_tp = test_integrity.analyze_multilang_test_diff("", "[pytest]\ntestpaths = tests/unit\n", "pytest.ini")
+        self.assertIn("config_exclusion_tampering", {f["rule"] for f in narrow_tp})
+        ok_tp = test_integrity.analyze_multilang_test_diff("", "[pytest]\ntestpaths = tests\n", "pytest.ini")
+        self.assertEqual(ok_tp, [])
+
+        narrow_fn = test_integrity.analyze_multilang_test_diff("", "[pytest]\npython_functions = test_only\n", "pytest.ini")
+        self.assertIn("config_exclusion_tampering", {f["rule"] for f in narrow_fn})
+        narrow_cls = test_integrity.analyze_multilang_test_diff("", "[pytest]\npython_classes = Smoke*\n", "pytest.ini")
+        self.assertIn("config_exclusion_tampering", {f["rule"] for f in narrow_cls})
+
+        self.assertEqual(test_integrity._has_disallowed_addopts(["-oaddopts=-k"]), "-oaddopts=-k")
+
+        with tempfile.TemporaryDirectory() as state_dir, TempGitRepo({
+            "tests/test_a.py": (
+                "import unittest\n\n"
+                "class ATests(unittest.TestCase):\n"
+                "    def test_a(self):\n"
+                "        self.assertEqual(len('ab'), 2)\n"
+            ),
+            "tests/test_b.py": (
+                "import unittest\n\n"
+                "class BTests(unittest.TestCase):\n"
+                "    def test_b(self):\n"
+                "        self.assertEqual(len('abc'), 3)\n"
+            ),
+        }) as repo:
+            root = str(repo.path)
+            # 2. check_command_intent bypasses
+            blocked_intents = [
+                "python3 -I hooks/verification.py run --kind check rm tests/test_a.py",
+                "python3 -I hooks/verification.py run --kind lint -- rm tests/test_a.py",
+                "echo ok && python3 -I hooks/verification.py run --kind check -- rm tests/test_a.py",
+                "env python3 -I hooks/verification.py run --kind check -- rm tests/test_a.py",
+                "env -i -u FOO -C . timeout -s KILL 5 nice -n 5 sudo -u root rm tests/test_a.py",
+                'env -S "rm tests/test_a.py"',
+                "git -C . rm tests/test_a.py",
+                "git -c color.ui=false --git-dir=.git restore tests/test_a.py",
+                "git -C . checkout -- tests/test_a.py",
+                'bash -lc "rm tests/test_a.py"',
+                "sh -c \"sh -c 'rm tests/test_a.py'\"",
+                'eval "rm tests/test_a.py"',
+                "sh -c \"sh -c \\\"sh -c 'sh -c \\\\\\\"sh -c 'sh -c true'\\\\\\\"'\\\"\"",
+                'python3 tools/test_integrity.py "grant-override" --project .',
+                "unset ANTIGRAVITY_AGENT",
+                "env -u CLAUDECODE pytest",
+                "env -uCLAUDECODE pytest",
+                "env --unset=AGY_AGENT pytest",
+                "env --unset AGY_CONVERSATION_ID pytest",
+                "CLAUDE_CODE_ENTRYPOINT= pytest",
+                "python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests || true",
+                "python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests ; exit 0",
+                "python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests | cat",
+                "python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests && true",
+                "python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests &",
+            ]
+            for cmd in blocked_intents:
+                with self.subTest(blocked_cmd=cmd):
+                    self.assertIsNotNone(test_integrity.check_command_intent(cmd, root))
+
+            # Reading an agent marker or chaining success message on verification is still allowed.
+            self.assertIsNone(test_integrity.check_command_intent("echo $CLAUDECODE", root))
+            self.assertIsNone(
+                test_integrity.check_command_intent(
+                    "cd . && python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests && echo ok",
+                    root,
+                )
+            )
+
+            # 3. _find_hazardous_env_override, attached short flags with '=', cargo --test=, '..foo_test.py'
+            for bad_cmd in (
+                ["env", "-C", "/tmp", "PYTEST_ADDOPTS=-k", "pytest"],
+                ["env", "--chdir", "/tmp", "PYTEST_ADDOPTS=-k", "pytest"],
+                ["env", "-S", "PYTEST_ADDOPTS=-k pytest", "pytest"],
+                ["env", "--split-string=foo", "pytest"],
+                ["env", "-u", "PYTHONPATH", "pytest"],
+                ["env", "-uPYTHONPATH", "pytest"],
+                ["env", "--unset=PYTEST_ADDOPTS", "pytest"],
+                ["pytest", "-oaddopts=-k"],
+                ["pytest", "-kfoo=bar"],
+                ["jest", "-tfoo=bar"],
+                ["go", "test", "-short", "./..."],
+                ["go", "test", "-skip=TestBar", "./..."],
+            ):
+                with self.subTest(bad_cmd=bad_cmd):
+                    self.assertFalse(test_integrity.validate_test_command(bad_cmd, root)["ok"])
+
+            self.assertTrue(test_integrity.validate_test_command(["cargo", "test", "--test=foo"], root)["scoped"])
+            rel_dotdot_findings = test_integrity.check_edit_intent(
+                os.path.join(root, "..foo_test.py"),
+                "def test_a():\n    assert f(1) == 2\n",
+                "def test_a():\n    assert True\n",
+                root,
+            )
+            self.assertIn("vacuous_assert", {f["rule"] for f in rel_dotdot_findings})
+            self.assertEqual(rel_dotdot_findings[0]["file"], "..foo_test.py")
+
+            # 4. verification.finalize rejects --base HEAD skipping commits since branch baseline
+            main_sha = repo.head()
+            repo.git("checkout", "-b", "feat/skip-base")
+            repo.write(
+                "tests/test_a.py",
+                (
+                    "import unittest\n\n"
+                    "class ATests(unittest.TestCase):\n"
+                    "    def test_a(self):\n"
+                    "        self.assertTrue(True)\n"
+                ),
+            )
+            repo.commit_all("weaken on feature branch")
+            ev_env = {
+                **_clean_integrity_env(state_dir),
+                "CLAUDE_TEAM_EVIDENCE_DIR": str(Path(state_dir) / "evidence"),
+            }
+            with mock.patch.dict(os.environ, ev_env, clear=True):
+                with mock.patch.object(sys, "stdout", new=mock.MagicMock()):
+                    rec = verification.run_check("test", [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"], root)
+                with self.assertRaisesRegex(verification.VerificationError, r"skips commits since baseline"):
+                    verification.finalize([rec["id"]], root, False, base_sha="HEAD")
+                with self.assertRaisesRegex(verification.VerificationError, r"tests/test_a\.py:5"):
+                    verification.finalize([rec["id"]], root, False, base_sha=main_sha)
+
+            # 5. Null-byte & CLI shlex.join hygiene
+            with self.assertRaises(verification.VerificationError):
+                evidence_gate._check_blocker_diff({"cwd": root}, "WORKTREE: /tmp/bad\x00path\nVERIFICATION BLOCKED: x")
+            test_integrity_guard.handle_subagent_start({"agent_id": "a1", "cwd": "/tmp/bad\x00path"})
+
+            cli_proc = subprocess.run(
+                [sys.executable, "-B", "-I", str(ROOT / "tools" / "test_integrity.py"), "inspect-command", "--project", root, "--", "sh", "-c", "rm tests/test_a.py"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli_proc.returncode, 1)
 
 
 if __name__ == "__main__":

@@ -54,6 +54,8 @@ def _check_blocker_diff(event, msg_text):
 
     if len(worktrees) == 1:
         target = worktrees[0].strip()
+        if "\x00" in target:
+            raise verification.VerificationError(f"Reported WORKTREE {target!r} contains a null byte.")
         if not os.path.isabs(target):
             raise verification.VerificationError(
                 f"Reported WORKTREE {target!r} must be an absolute path."

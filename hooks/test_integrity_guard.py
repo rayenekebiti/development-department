@@ -201,7 +201,7 @@ def handle_subagent_start(event: dict) -> None:
     if not isinstance(agent_id, str) or not agent_id.strip():
         return
     cwd = event.get("cwd") or os.getcwd()
-    if not isinstance(cwd, str) or not cwd:
+    if not isinstance(cwd, str) or not cwd or "\x00" in cwd:
         return
     ti = _load_test_integrity()
     ti.record_subagent_base(agent_id, cwd)
