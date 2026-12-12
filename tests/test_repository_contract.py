@@ -1,7 +1,10 @@
+import ast
 import json
 from pathlib import Path
 import re
 import shlex
+import stat
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -330,6 +333,111 @@ class RepositoryContract(unittest.TestCase):
                 self.assertIn(effort, valid_efforts)
                 expected = "low" if agy_path.name in low_effort_agents else "medium"
                 self.assertEqual(effort, expected)
+
+    def test_claude_settings_wires_test_integrity_guard_pretooluse_and_subagent_start(self):
+        settings = json.loads((ROOT / "settings" / "settings-snippet.json").read_text(encoding="utf-8"))
+        hooks = settings["hooks"]
+
+        pretool_groups = hooks["PreToolUse"]
+        guard_groups = [
+            g for g in pretool_groups
+            if any("test_integrity_guard.py" in h.get("command", "") for h in g.get("hooks", []))
+        ]
+        self.assertEqual(len(guard_groups), 1)
+        matcher = guard_groups[0].get("matcher", "")
+        for tool_name in ("Bash", "Edit", "MultiEdit", "Write", "NotebookEdit"):
+            self.assertIn(tool_name, matcher)
+
+        subagent_start_cmds = _iter_hook_commands(hooks["SubagentStart"])
+        self.assertTrue(
+            any(
+                "test_integrity_guard.py" in cmd and "subagent-start" in cmd
+                for cmd in subagent_start_cmds
+            ),
+            f"Expected test_integrity_guard.py subagent-start in SubagentStart: {subagent_start_cmds}",
+        )
+
+    def test_agy_hooks_and_installers_wire_test_integrity_system(self):
+        agy_hooks = json.loads((ROOT / "agy-plugin" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("test-integrity-guard", agy_hooks)
+        pretool_groups = agy_hooks["test-integrity-guard"]["PreToolUse"]
+        self.assertTrue(pretool_groups)
+        matcher = pretool_groups[0].get("matcher", "")
+        for tool_name in ("run_command", "edit_file", "write_file", "invoke_subagent"):
+            self.assertIn(tool_name, matcher)
+        cmds = _iter_hook_commands(pretool_groups)
+        self.assertIn("python3 -I ./hooks/agy_test_integrity_guard.py", cmds)
+
+        install_agy = (ROOT / "install-agy.sh").read_text(encoding="utf-8")
+        self.assertIn('cp "$HERE/hooks/test_integrity.py" "$PLUGIN_DEST/hooks/test_integrity.py"', install_agy)
+        self.assertIn('cp "$HERE/tools/"*.py "$PLUGIN_DEST/tools/"', install_agy)
+
+        install_sh = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn('for f in "$HERE"/hooks/*.py; do', install_sh)
+        self.assertIn('for f in "$HERE"/tools/*.py; do', install_sh)
+
+    def test_test_integrity_modules_are_stdlib_only_and_entrypoints_are_executable(self):
+        stdlib_names = sys.stdlib_module_names
+        local_sibling_modules = {
+            "test_integrity",
+            "agy_hook_io",
+            "agy_role_tracker",
+        }
+        modules = [
+            ("hooks/test_integrity.py", False),
+            ("hooks/test_integrity_guard.py", True),
+            ("agy-plugin/hooks/agy_test_integrity_guard.py", True),
+            ("tools/test_integrity.py", True),
+        ]
+        for rel, is_entrypoint in modules:
+            path = ROOT / rel
+            with self.subTest(module=rel):
+                self.assertTrue(path.is_file(), f"Missing {rel}")
+                source = path.read_text(encoding="utf-8")
+                if is_entrypoint:
+                    self.assertTrue(source.startswith("#!/usr/bin/env python3"), f"{rel} missing python3 shebang")
+                    self.assertTrue(path.stat().st_mode & stat.S_IXUSR, f"{rel} must be executable")
+                tree = ast.parse(source, filename=rel)
+                imported: set[str] = set()
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            imported.add(alias.name.split(".")[0])
+                    elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                        imported.add(node.module.split(".")[0])
+                non_stdlib = sorted(
+                    name for name in imported
+                    if name not in stdlib_names and name not in local_sibling_modules
+                )
+                self.assertEqual(non_stdlib, [], f"{rel} has non-stdlib imports: {non_stdlib}")
+
+    def test_agent_guidance_and_readme_document_test_integrity_and_overrides(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for token in (
+            "test_integrity_guard.py",
+            "agy_test_integrity_guard.py",
+            "tools/test_integrity.py",
+            "grant-override",
+            "revoke-override",
+            "verification.py finalize",
+        ):
+            self.assertIn(token, readme, f"README.md missing '{token}'")
+
+        agent_contracts = [
+            ("agents/team-lead.md", ("STATUS: NEEDS YOU", "grant-override", "test_integrity.py check")),
+            ("agents/feature-builder.md", ("test_integrity_guard", "grant-override", "STATUS: NEEDS YOU")),
+            ("agents/test-writer.md", ("test_integrity_guard", "grant-override", "STATUS: NEEDS YOU")),
+            ("agents/code-reviewer.md", ("test_integrity.py check", "grant-override")),
+            ("agy-plugin/agents/team-lead.md", ("agy_test_integrity_guard", "grant-override", "test_integrity.py")),
+            ("agy-plugin/agents/feature-builder.md", ("test_integrity_guard", "grant-override", "STATUS: NEEDS YOU")),
+            ("agy-plugin/agents/test-writer.md", ("test_integrity_guard", "grant-override", "STATUS: NEEDS YOU")),
+            ("agy-plugin/agents/code-reviewer.md", ("test_integrity.py", "check")),
+        ]
+        for rel, required_tokens in agent_contracts:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for token in required_tokens:
+                with self.subTest(doc=rel, token=token):
+                    self.assertIn(token, text, f"{rel} missing '{token}'")
 
 
 if __name__ == "__main__":

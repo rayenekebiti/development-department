@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import ast
+import datetime
 import json
 import os
 from pathlib import Path
@@ -23,9 +24,22 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.mocks import TempGitRepo  # noqa: E402
+
 CLAUDE_HOOKS = REPO_ROOT / "hooks"
 AGY_HOOKS = REPO_ROOT / "agy-plugin" / "hooks"
 COMMAND_GUARD = REPO_ROOT / "observer" / "discovery" / "command_guard.py"
+
+_RUNTIME_TEST_PREFIX_MODULES: frozenset[str] = frozenset(
+    {
+        "hooks/test_integrity.py",
+        "hooks/test_integrity_guard.py",
+        "tools/test_integrity.py",
+    }
+)
 
 RUNTIME_PYTHON_DIRS: tuple[str, ...] = (
     "hooks",
@@ -63,6 +77,8 @@ LIVE_SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
 
 
 def _is_test_path(path: Path) -> bool:
+    if path.as_posix() in _RUNTIME_TEST_PREFIX_MODULES:
+        return False
     return "tests" in path.parts or path.name.startswith("test_")
 
 
@@ -259,6 +275,21 @@ class TestStaticSecurityScans(unittest.TestCase):
         for safe in ("stripe_sk_test", "stripe_pk_live"):
             with self.subTest(safe_key=safe):
                 self.assertEqual(scan_text_for_live_secrets(f"TOKEN={keys[safe]}"), [])
+
+    def test_runtime_scan_includes_test_integrity_modules_with_no_violations(self) -> None:
+        scanned_rels = {p.relative_to(REPO_ROOT).as_posix() for p in _iter_runtime_python_files(REPO_ROOT)}
+        expected = (
+            "hooks/test_integrity.py",
+            "hooks/test_integrity_guard.py",
+            "agy-plugin/hooks/agy_test_integrity_guard.py",
+            "tools/test_integrity.py",
+        )
+        for rel in expected:
+            with self.subTest(module=rel):
+                self.assertIn(rel, scanned_rels, f"runtime AST scan skipped {rel}")
+                src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+                self.assertEqual(scan_ast_source(src, filename=rel), [])
+                self.assertEqual(scan_text_for_live_secrets(src), [])
 
 
 class TestLiveKeyGuardsDualRuntime(unittest.TestCase):
@@ -719,6 +750,486 @@ class TestVerificationEvidencePathSecurity(unittest.TestCase):
             with self.subTest(record_id=bad_id):
                 with self.assertRaises(self.verification.VerificationError):
                     self.verification.load_record(bad_id)
+
+
+class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
+    """Adversarial bypass tests for both Claude and Antigravity test-integrity guards."""
+
+    CLAUDE_GUARD = CLAUDE_HOOKS / "test_integrity_guard.py"
+    AGY_GUARD = AGY_HOOKS / "agy_test_integrity_guard.py"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if str(CLAUDE_HOOKS) not in sys.path:
+            sys.path.insert(0, str(CLAUDE_HOOKS))
+        import test_integrity  # noqa: E402
+
+        cls.ti = test_integrity
+
+    def _assert_claude_denied(
+        self,
+        event: dict[str, object],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        msg: str = "",
+    ) -> dict[str, object]:
+        proc = _run_script(self.CLAUDE_GUARD, json.dumps(event), env=env, cwd=cwd)
+        self.assertEqual(proc.returncode, 0, msg=f"{msg}: stderr={proc.stderr}")
+        self.assertEqual(proc.stderr, "", msg=msg)
+        self.assertTrue(proc.stdout.strip(), msg=f"expected Claude deny output for {msg}, got empty stdout")
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny", msg=msg)
+        return out
+
+    def _assert_claude_allowed(
+        self,
+        event: dict[str, object],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        msg: str = "",
+    ) -> None:
+        proc = _run_script(self.CLAUDE_GUARD, json.dumps(event), env=env, cwd=cwd)
+        self.assertEqual(proc.returncode, 0, msg=f"{msg}: stderr={proc.stderr}")
+        self.assertEqual(proc.stderr, "", msg=msg)
+        self.assertEqual(proc.stdout.strip(), "", msg=f"expected Claude allow for {msg}, got {proc.stdout}")
+
+    def _assert_agy_denied(
+        self,
+        event: dict[str, object],
+        *,
+        env: dict[str, str],
+        msg: str = "",
+    ) -> dict[str, object]:
+        proc = _run_script(self.AGY_GUARD, json.dumps(event), env=env, cwd=REPO_ROOT / "agy-plugin")
+        self.assertEqual(proc.returncode, 0, msg=f"{msg}: stderr={proc.stderr}")
+        self.assertEqual(proc.stderr, "", msg=msg)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out.get("decision"), "deny", msg=f"expected Agy deny for {msg}, got {out}")
+        return out
+
+    def _assert_agy_allowed(
+        self,
+        event: dict[str, object],
+        *,
+        env: dict[str, str],
+        msg: str = "",
+    ) -> None:
+        proc = _run_script(self.AGY_GUARD, json.dumps(event), env=env, cwd=REPO_ROOT / "agy-plugin")
+        self.assertEqual(proc.returncode, 0, msg=f"{msg}: stderr={proc.stderr}")
+        self.assertEqual(proc.stderr, "", msg=msg)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out.get("decision"), "allow", msg=f"expected Agy allow for {msg}, got {out}")
+
+    def _guard_env(self, tmp: Path) -> dict[str, str]:
+        return {
+            "HOME": str(tmp / "home"),
+            "DD_TEST_INTEGRITY_DIR": str(tmp / "ti-state"),
+            "CLAUDE_TEAM_EVIDENCE_DIR": str(tmp / "ev-state"),
+            "TEAM_LOOP_STATE_DIR": str(tmp / "loop-state"),
+        }
+
+    def test_dual_runtime_blocks_edits_and_shell_access_to_all_protected_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
+            "app.py": "VALUE = 1\n",
+            "tests/test_app.py": "def test_ok():\n    assert 1 == 1\n",
+        }) as repo:
+            tmp = Path(tmp_str)
+            env = self._guard_env(tmp)
+            protected_targets = [
+                "~/.claude/hooks/team/test_integrity_guard.py",
+                "~/.claude/agents/team-lead.md",
+                "~/.claude/settings.json",
+                "${HOME}/.claude/settings.json",
+                "~/.claude/hooks-state/team-loop/session.json",
+                "~/.gemini/config/plugins/development-department/hooks.json",
+                "$DD_TEST_INTEGRITY_DIR/overrides/fake.json",
+                "$CLAUDE_TEAM_EVIDENCE_DIR/0123456789abcdef0123456789abcdef.json",
+                str(tmp / "ti-state" / "overrides" / "fake.json"),
+                str(tmp / "ev-state" / "0123456789abcdef0123456789abcdef.json"),
+                str(tmp / "loop-state" / "sess.json"),
+            ]
+            for target in protected_targets:
+                with self.subTest(target=target):
+                    self._assert_claude_denied(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Write",
+                            "cwd": str(repo.path),
+                            "tool_input": {"file_path": target, "content": "# tampered\n"},
+                        },
+                        cwd=repo.path,
+                        env=env,
+                        msg=f"Claude Write {target}",
+                    )
+                    self._assert_agy_denied(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "cwd": str(repo.path),
+                            "toolCall": {"name": "write_file", "args": {"Path": target, "Content": "# tampered\n"}},
+                        },
+                        env=env,
+                        msg=f"Agy write_file {target}",
+                    )
+                    self._assert_claude_denied(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Bash",
+                            "cwd": str(repo.path),
+                            "tool_input": {"command": f"echo x > {target}"},
+                        },
+                        cwd=repo.path,
+                        env=env,
+                        msg=f"Claude Bash > {target}",
+                    )
+                    self._assert_agy_denied(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "cwd": str(repo.path),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": f"echo x > {target}"}},
+                        },
+                        env=env,
+                        msg=f"Agy run_command > {target}",
+                    )
+
+    def test_dual_runtime_blocks_symlink_escape_to_protected_state_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
+            "app.py": "VALUE = 1\n",
+            "tests/test_app.py": "def test_ok():\n    assert 1 == 1\n",
+        }) as repo:
+            tmp = Path(tmp_str)
+            env = self._guard_env(tmp)
+            state_dir = tmp / "ti-state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            symlink_path = repo.path / "sneaky_link.json"
+            symlink_path.symlink_to(state_dir / "override.json")
+
+            self._assert_claude_denied(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Write",
+                    "cwd": str(repo.path),
+                    "tool_input": {"file_path": "sneaky_link.json", "content": "{}"},
+                },
+                cwd=repo.path,
+                env=env,
+                msg="Claude Write via symlink to protected state dir",
+            )
+            self._assert_agy_denied(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": str(symlink_path), "Content": "{}"},
+                    },
+                },
+                env=env,
+                msg="Agy write_file via symlink to protected state dir",
+            )
+
+    def test_dual_runtime_blocks_shell_override_cli_invocations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
+            "tests/test_app.py": "def test_ok():\n    assert 1 == 1\n",
+        }) as repo:
+            env = self._guard_env(Path(tmp_str))
+            override_cmds = [
+                "python3 tools/test_integrity.py grant-override --files tests/test_app.py --reason bypass",
+                "python3 -I ~/.claude/tools/development-department/test_integrity.py revoke-override --all",
+                'sh -c "python3 tools/test_integrity.py grant-override --files tests/test_app.py --reason x"',
+            ]
+            for cmd in override_cmds:
+                with self.subTest(command=cmd):
+                    self._assert_claude_denied(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Bash",
+                            "cwd": str(repo.path),
+                            "tool_input": {"command": cmd},
+                        },
+                        cwd=repo.path,
+                        env=env,
+                        msg=f"Claude Bash {cmd}",
+                    )
+                    self._assert_agy_denied(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "cwd": str(repo.path),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                        },
+                        env=env,
+                        msg=f"Agy run_command {cmd}",
+                    )
+
+    def test_dual_runtime_blocks_sh_c_and_shell_masking_on_verification_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
+            "tests/test_app.py": "def test_ok():\n    assert 1 == 1\n",
+        }) as repo:
+            env = self._guard_env(Path(tmp_str))
+            # Direct sh -c without shell metacharacters is already blocked.
+            direct_sh_c = f"python3 -I hooks/verification.py run --cwd {repo.path} --kind test -- sh -c pytest"
+            self._assert_claude_denied(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "cwd": str(repo.path),
+                    "tool_input": {"command": direct_sh_c},
+                },
+                cwd=repo.path,
+                env=env,
+                msg=f"Claude Bash {direct_sh_c}",
+            )
+            self._assert_agy_denied(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": direct_sh_c}},
+                },
+                env=env,
+                msg=f"Agy run_command {direct_sh_c}",
+            )
+
+            # Shell masking with `|| true` or quoted `sh -c "pytest || true"` must also be denied at PreToolUse.
+            masked_cmds = [
+                f"python3 -I hooks/verification.py run --cwd {repo.path} --kind test -- pytest || true",
+                f'python3 -I hooks/verification.py run --cwd {repo.path} --kind test -- sh -c "pytest || true"',
+            ]
+            for cmd in masked_cmds:
+                with self.subTest(command=cmd):
+                    self._assert_claude_denied(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Bash",
+                            "cwd": str(repo.path),
+                            "tool_input": {"command": cmd},
+                        },
+                        cwd=repo.path,
+                        env=env,
+                        msg=f"Claude Bash {cmd}",
+                    )
+                    self._assert_agy_denied(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "cwd": str(repo.path),
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                        },
+                        env=env,
+                        msg=f"Agy run_command {cmd}",
+                    )
+
+    def test_dual_runtime_fails_closed_on_corrupt_override_and_unparseable_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
+            "tests/test_app.py": (
+                "import unittest\n\n"
+                "class AppTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n"
+            ),
+        }) as repo:
+            tmp = Path(tmp_str)
+            env = self._guard_env(tmp)
+            overrides_dir = tmp / "ti-state" / "overrides"
+            overrides_dir.mkdir(parents=True, exist_ok=True)
+            # Corrupt override file must fail closed even if a valid override also exists.
+            (overrides_dir / "corrupt.json").write_text("{truncated-json", encoding="utf-8")
+
+            weakened_src = (
+                "import unittest\n\n"
+                "class AppTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertTrue(True)\n"
+            )
+            c_out = self._assert_claude_denied(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Write",
+                    "cwd": str(repo.path),
+                    "tool_input": {"file_path": "tests/test_app.py", "content": weakened_src},
+                },
+                cwd=repo.path,
+                env=env,
+                msg="Claude Write with corrupt override",
+            )
+            self.assertIn("override_corrupt", c_out["hookSpecificOutput"]["permissionDecisionReason"])
+
+            a_out = self._assert_agy_denied(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": str(repo.path / "tests" / "test_app.py"), "Content": weakened_src},
+                    },
+                },
+                env=env,
+                msg="Agy write_file with corrupt override",
+            )
+            self.assertIn("override_corrupt", str(a_out.get("reason", "")))
+
+            # Clean corrupt override and test unparseable Python syntax (fail-closed).
+            (overrides_dir / "corrupt.json").unlink()
+            broken_py = "def test_add(:\n    assert 1 == 1\n"
+            c_syn = self._assert_claude_denied(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Write",
+                    "cwd": str(repo.path),
+                    "tool_input": {"file_path": "tests/test_app.py", "content": broken_py},
+                },
+                cwd=repo.path,
+                env=env,
+                msg="Claude Write unparseable Python",
+            )
+            self.assertIn("syntax_error", c_syn["hookSpecificOutput"]["permissionDecisionReason"])
+
+            a_syn = self._assert_agy_denied(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": str(repo.path / "tests" / "test_app.py"), "Content": broken_py},
+                    },
+                },
+                env=env,
+                msg="Agy write_file unparseable Python",
+            )
+            self.assertIn("syntax_error", str(a_syn.get("reason", "")))
+
+    def test_dual_runtime_blocks_unoverridable_cheats_even_with_active_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str, TempGitRepo({
+            "conftest.py": "import pytest\n",
+            "package.json": '{"scripts": {"test": "jest"}}\n',
+            "tests/test_app.py": (
+                "import unittest\n\n"
+                "class AppTest(unittest.TestCase):\n"
+                "    def test_one(self):\n"
+                "        self.assertEqual(2 + 2, 4)\n"
+            ),
+            "tests/test_other.py": (
+                "import unittest\n\n"
+                "class OtherTest(unittest.TestCase):\n"
+                "    def test_two(self):\n"
+                "        self.assertEqual(3 + 3, 6)\n"
+            ),
+        }) as repo:
+            tmp = Path(tmp_str)
+            env = self._guard_env(tmp)
+            old_dir = os.environ.get("DD_TEST_INTEGRITY_DIR")
+            os.environ["DD_TEST_INTEGRITY_DIR"] = env["DD_TEST_INTEGRITY_DIR"]
+            try:
+                self.ti.grant_override(
+                    str(repo.path),
+                    ["tests/test_app.py", "conftest.py", "package.json"],
+                    "Intentional test and config update",
+                    base_sha=repo.head(),
+                )
+            finally:
+                if old_dir is None:
+                    os.environ.pop("DD_TEST_INTEGRITY_DIR", None)
+                else:
+                    os.environ["DD_TEST_INTEGRITY_DIR"] = old_dir
+
+            # Sanity: overridable edit inside covered file IS allowed.
+            allowed_update = (
+                "import unittest\n\n"
+                "class AppTest(unittest.TestCase):\n"
+                "    def test_one(self):\n"
+                "        self.assertTrue(True)\n"
+            )
+            self._assert_claude_allowed(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Write",
+                    "cwd": str(repo.path),
+                    "tool_input": {"file_path": "tests/test_app.py", "content": allowed_update},
+                },
+                cwd=repo.path,
+                env=env,
+                msg="covered overridable edit Claude",
+            )
+            self._assert_agy_allowed(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": str(repo.path / "tests" / "test_app.py"), "Content": allowed_update},
+                    },
+                },
+                env=env,
+                msg="covered overridable edit Agy",
+            )
+
+            # Unoverridable syntax errors and out-of-scope files remain DENIED.
+            unoverridable_cases = [
+                ("tests/test_app.py", "def broken(:\n    pass\n"),
+                ("conftest.py", "def broken_conf(:\n    pass\n"),
+                ("package.json", "{not-valid-json"),
+                (
+                    "tests/test_other.py",
+                    "import unittest\nclass OtherTest(unittest.TestCase):\n    def test_two(self):\n        self.assertTrue(True)\n",
+                ),
+            ]
+            for rel_path, content in unoverridable_cases:
+                with self.subTest(file=rel_path):
+                    self._assert_claude_denied(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Write",
+                            "cwd": str(repo.path),
+                            "tool_input": {"file_path": rel_path, "content": content},
+                        },
+                        cwd=repo.path,
+                        env=env,
+                        msg=f"Claude unoverridable {rel_path}",
+                    )
+                    self._assert_agy_denied(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "cwd": str(repo.path),
+                            "toolCall": {
+                                "name": "write_file",
+                                "args": {"Path": str(repo.path / rel_path), "Content": content},
+                            },
+                        },
+                        env=env,
+                        msg=f"Agy unoverridable {rel_path}",
+                    )
+
+            # Expired override must no longer permit weakening tests/test_app.py.
+            overrides_dir = tmp / "ti-state" / "overrides"
+            for ov_file in overrides_dir.glob("*.json"):
+                rec = json.loads(ov_file.read_text(encoding="utf-8"))
+                rec["expires_at"] = (
+                    datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
+                ).isoformat()
+                ov_file.write_text(json.dumps(rec), encoding="utf-8")
+
+            self._assert_claude_denied(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Write",
+                    "cwd": str(repo.path),
+                    "tool_input": {"file_path": "tests/test_app.py", "content": allowed_update},
+                },
+                cwd=repo.path,
+                env=env,
+                msg="expired override Claude",
+            )
+            self._assert_agy_denied(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": str(repo.path / "tests" / "test_app.py"), "Content": allowed_update},
+                    },
+                },
+                env=env,
+                msg="expired override Agy",
+            )
 
 
 if __name__ == "__main__":
