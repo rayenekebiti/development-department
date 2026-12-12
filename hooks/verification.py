@@ -81,12 +81,14 @@ def git(cwd, *args, check=True):
 
 def snapshot(cwd):
     """Hash worktree files and porcelain state without following symlinks."""
+    if not isinstance(cwd, str) or not cwd or "\x00" in cwd:
+        raise VerificationError("verification requires a readable git worktree: invalid path")
     try:
         root = os.path.realpath(git(cwd, "rev-parse", "--show-toplevel").stdout.strip())
         head = git(root, "rev-parse", "HEAD").stdout.strip()
         listed = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").stdout
         status = git(root, "status", "--porcelain=v1", "--untracked-files=all").stdout
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         detail = getattr(exc, "stderr", "") or str(exc)
         raise VerificationError(f"verification requires a readable git worktree: {detail.strip()}") from exc
 
@@ -343,17 +345,18 @@ def finalize(ids, cwd, require_ci, base_sha=None):
         except test_integrity.TestIntegrityError as exc:
             raise VerificationError(str(exc)) from exc
         if resolved_explicit != baseline_default:
-            is_newer = git(
+            is_ancestor = git(
                 current["root"],
                 "merge-base",
                 "--is-ancestor",
-                baseline_default,
                 resolved_explicit,
+                baseline_default,
                 check=False,
             )
-            if is_newer.returncode == 0:
+            if is_ancestor.returncode != 0:
                 raise VerificationError(
-                    f"--base {resolved_explicit[:12]} skips commits since baseline {baseline_default[:12]}"
+                    f"--base {resolved_explicit[:12]} skips commits since baseline "
+                    f"{baseline_default[:12]} or is not an ancestor"
                 )
     diff_report = test_integrity.check_diff(current["root"], base_sha=base_sha)
     if not diff_report.get("ok"):
@@ -418,18 +421,18 @@ def validate_final_message(message, cwd, require_ci=False):
 
 
 def parser():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = p.add_subparsers(dest="action", required=True)
-    run = sub.add_parser("run", help="execute one command and record its real exit code")
+    run = sub.add_parser("run", help="execute one command and record its real exit code", allow_abbrev=False)
     run.add_argument("--kind", choices=CHECK_KINDS, default="check")
     run.add_argument("--cwd", default=os.getcwd())
     run.add_argument("command", nargs=argparse.REMAINDER)
-    final = sub.add_parser("finalize", help="validate evidence and optionally require GitHub CI")
+    final = sub.add_parser("finalize", help="validate evidence and optionally require GitHub CI", allow_abbrev=False)
     final.add_argument("--evidence", action="append", required=True, metavar="ID")
     final.add_argument("--cwd", default=os.getcwd())
     final.add_argument("--require-ci", action="store_true")
     final.add_argument("--base", default=None, help="base commit SHA/ref for test-integrity diff")
-    show = sub.add_parser("show", help="print one record without changing it")
+    show = sub.add_parser("show", help="print one record without changing it", allow_abbrev=False)
     show.add_argument("id")
     return p
 

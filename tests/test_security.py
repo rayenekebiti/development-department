@@ -1260,6 +1260,19 @@ class TestTestIntegrityGuardsAdversarial(unittest.TestCase):
                 'python3 tools/test_integrity.py "grant-override"',
                 "unset ANTIGRAVITY_AGENT && pytest",
                 "env -uCLAUDECODE pytest",
+                "echo ok# ; rm tests/test_app.py",
+                "python3 -I hooks/verification.py run --ki check -- rm tests/test_app.py",
+                "python3 -I -m verification run --kind check -- rm tests/test_app.py",
+                'bash -c -- "rm tests/test_app.py"',
+                r"bash -c $'rm\x20tests/test_app.py'",
+                "env -iuCLAUDECODE pytest",
+                "python3 -I hooks/verification.py run --kind test -- env -iuPYTHONPATH pytest",
+                "env -u DD_TEST_INTEGRITY_BASE pytest",
+                "unset -v DD_TEST_INTEGRITY_BASE && pytest",
+                "python3 -Bc\"open('tests/test_app.py', 'w').write('x')\"",
+                "! python3 -I hooks/verification.py run --kind test -- pytest",
+                "python3 -I hooks/verification.py run --kind test -- pytest |& cat",
+                "python3 -I hooks/verification.py run --kind test -- pytest -qkfoo",
             ]
             for cmd in bypass_cmds:
                 with self.subTest(cmd=cmd):

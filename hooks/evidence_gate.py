@@ -102,7 +102,7 @@ def validate_event(event):
             "the EVIDENCE lines it prints and a WORKTREE: <absolute path> line. Prose such as "
             "'tests passed' is not evidence.")
     worktrees = WORKTREE.findall(msg)
-    if len(worktrees) != 1 or not os.path.isabs(worktrees[0]):
+    if len(worktrees) != 1 or "\x00" in worktrees[0] or not os.path.isabs(worktrees[0]):
         raise verification.VerificationError(
             "Report exactly one `WORKTREE: <absolute path>` line for the isolated agent checkout.")
     current = verification.snapshot(worktrees[0])

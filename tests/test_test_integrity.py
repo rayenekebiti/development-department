@@ -898,6 +898,140 @@ class ReviewFixRegressionTests(unittest.TestCase):
             )
             self.assertEqual(cli_proc.returncode, 1)
 
+    def test_review_round3_hardening_regressions(self) -> None:
+        # 1. Null-byte fail-closed guards in evidence_gate, verification.snapshot, resolve_base_sha.
+        ev_id = "a" * 32
+        with self.assertRaises(verification.VerificationError):
+            evidence_gate.validate_event({"last_assistant_message": f"EVIDENCE: {ev_id}\nWORKTREE: /tmp/bad\x00wt"})
+        for bad_cwd in ("", None, "/tmp/bad\x00wt"):
+            with self.subTest(bad_cwd=bad_cwd), self.assertRaises(verification.VerificationError):
+                verification.snapshot(bad_cwd)
+
+        # 2. argparse allow_abbrev=False.
+        with self.assertRaises(SystemExit), mock.patch.object(sys, "stderr", new=mock.MagicMock()):
+            verification.parser().parse_args(["run", "--ki", "check", "--", "echo", "ok"])
+
+        with tempfile.TemporaryDirectory() as state_dir, TempGitRepo({
+            "tests/test_a.py": (
+                "import unittest\n\n"
+                "class ATests(unittest.TestCase):\n"
+                "    def test_a(self):\n"
+                "        self.assertEqual(len('ab'), 2)\n"
+            ),
+            "tests/test_b.py": (
+                "import unittest\n\n"
+                "class BTests(unittest.TestCase):\n"
+                "    def test_b(self):\n"
+                "        self.assertEqual(len('abc'), 3)\n"
+            ),
+        }) as repo:
+            root = str(repo.path)
+            with self.assertRaises(test_integrity.TestIntegrityError):
+                test_integrity.resolve_base_sha(root, explicit_base="bad\x00ref")
+
+            # 3. Round 3 check_command_intent bypasses: abbreviations, -m verification, POSIX #, |& / ! / compound,
+            #    bash -c -- / -e / $'...', env clustered flags & -S loops, Python -Bc<code>, protected env unsets.
+            blocked_cmds = [
+                "python3 -I hooks/verification.py run --ki check -- rm tests/test_a.py",
+                "python3 -I -m verification run --kind check -- rm tests/test_a.py",
+                "python3 -B -m hooks.verification run --kind check -- rm tests/test_a.py",
+                "python3 -I -m verification finalize --evidence " + ev_id + " || true",
+                "echo ok# ; rm tests/test_a.py",
+                "echo ok # comment\nrm tests/test_a.py",
+                "python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests |& cat",
+                "! python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests",
+                "python3 -I hooks/verification.py run --kind test -- python3 -B -m unittest discover -s tests || { true; }",
+                "case x in x) echo ok ;; esac; rm tests/test_a.py",
+                "{ rm tests/test_a.py; }",
+                "if true; then rm tests/test_a.py; fi",
+                "exec rm tests/test_a.py",
+                'bash -c -- "rm tests/test_a.py"',
+                'bash -c -e "rm tests/test_a.py"',
+                "bash -c $'rm tests/test_a.py'",
+                r"bash -c $'rm\x20tests/test_a.py'",
+                "env -iuCLAUDECODE pytest",
+                "env -iC . rm tests/test_a.py",
+                "env -a foo -f /dev/null rm tests/test_a.py",
+                'env -iS "rm tests/test_a.py"',
+                'env -S "-S \\"-S \\\\\\"-S \\\\\\\\\\\\\\"-S true\\\\\\\\\\\\\\"\\\\\\"\\"" pytest',
+                "python3 -Bc\"open('tests/test_a.py', 'w').write('x')\"",
+                "env -u DD_TEST_INTEGRITY_BASE pytest",
+                "env --unset=DD_TEST_INTEGRITY_BASE pytest",
+                "unset -v DD_TEST_INTEGRITY_BASE && pytest",
+                "env -u CLAUDE_TEAM_EVIDENCE_DIR pytest",
+            ]
+            for cmd in blocked_cmds:
+                with self.subTest(blocked_cmd=cmd):
+                    self.assertIsNotNone(test_integrity.check_command_intent(cmd, root))
+
+            # Benign POSIX comments and legitimate -m verification runs stay allowed.
+            for allowed_cmd in (
+                "echo 'ok' # benign comment",
+                "python3 -I -m verification run --kind test -- python3 -B -m unittest discover -s tests",
+            ):
+                with self.subTest(allowed_cmd=allowed_cmd):
+                    self.assertIsNone(test_integrity.check_command_intent(allowed_cmd, root))
+
+            # 4. Clustered short flags, |& / ! in validate_test_command, and pytest >=60s summary.
+            for bad_cmd in (
+                ["pytest", "|&", "cat"],
+                ["!", "pytest"],
+                ["env", "-", "PYTEST_ADDOPTS=-k", "pytest"],
+                ["env", "-iuPYTHONPATH", "pytest"],
+                ["env", "-iC", ".", "PYTEST_ADDOPTS=-k", "pytest"],
+                ["env", "-S", "true", "PYTEST_ADDOPTS=-k", "pytest"],
+                ["pytest", "-qkfoo"],
+                ["pytest", "-skfoo"],
+                [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-vkfoo"],
+            ):
+                with self.subTest(bad_cmd=bad_cmd):
+                    self.assertFalse(test_integrity.validate_test_command(bad_cmd, root)["ok"])
+
+            parsed_long = test_integrity.parse_test_output(
+                ["pytest"], "=== 5 passed in 65.12s (0:01:05) ===\n", root
+            )
+            self.assertTrue(parsed_long["ok"])
+            self.assertEqual(parsed_long["passed"], 5)
+
+            # 5. Detached HEAD resolves merge-base & finalize rejects unrelated/forged orphan --base.
+            main_sha = repo.head()
+            repo.git("checkout", "-b", "feat/round3")
+            repo.write(
+                "tests/test_a.py",
+                (
+                    "import unittest\n\n"
+                    "class ATests(unittest.TestCase):\n"
+                    "    def test_a(self):\n"
+                    "        self.assertTrue(True)\n"
+                ),
+            )
+            repo.commit_all("weaken on feature branch")
+            feat_sha = repo.head()
+
+            # Create an unrelated orphan commit with the weakened test.
+            repo.git("checkout", "--orphan", "forged-orphan")
+            repo.commit_all("forged orphan baseline")
+            orphan_sha = repo.head()
+
+            # Detach at feat_sha and verify resolve_base_sha resolves main_sha.
+            repo.git("checkout", "--detach", feat_sha)
+            with mock.patch.dict(os.environ, _clean_integrity_env(state_dir), clear=True):
+                self.assertEqual(test_integrity.resolve_base_sha(root), main_sha)
+
+            ev_env = {
+                **_clean_integrity_env(state_dir),
+                "CLAUDE_TEAM_EVIDENCE_DIR": str(Path(state_dir) / "evidence"),
+            }
+            with mock.patch.dict(os.environ, ev_env, clear=True):
+                with mock.patch.object(sys, "stdout", new=mock.MagicMock()):
+                    rec = verification.run_check(
+                        "test",
+                        [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
+                        root,
+                    )
+                with self.assertRaisesRegex(verification.VerificationError, r"skips commits since baseline|not an ancestor"):
+                    verification.finalize([rec["id"]], root, False, base_sha=orphan_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1605,12 +1605,90 @@ def _match_prefix_in_text(expanded: str, prefix: str) -> bool:
     return norm_prefix in expanded
 
 
+_PROTECTED_STATE_ENV_VARS: tuple[str, ...] = (
+    "DD_TEST_INTEGRITY_DIR",
+    "CLAUDE_TEAM_EVIDENCE_DIR",
+    "AGY_ROLE_STATE_DIR",
+    "TEAM_LOOP_STATE_DIR",
+    "DD_TEST_INTEGRITY_BASE",
+)
+
+
+def _strip_posix_shell_comments(text: str) -> str:
+    """Strip POSIX shell ``#...`` comments while preserving mid-word and quoted ``#``."""
+    out: list[str] = []
+    state: str | None = None  # None, "single", "ansi", "double"
+    at_word_boundary = True
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if state is None:
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                at_word_boundary = False
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "'":
+                out.append("$'")
+                i += 2
+                state = "ansi"
+                at_word_boundary = False
+                continue
+            if ch == "'":
+                out.append(ch)
+                i += 1
+                state = "single"
+                at_word_boundary = False
+                continue
+            if ch == '"':
+                out.append(ch)
+                i += 1
+                state = "double"
+                at_word_boundary = False
+                continue
+            if ch == "#" and at_word_boundary:
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            out.append(ch)
+            at_word_boundary = ch.isspace() or ch in ";&|()<>\n"
+            i += 1
+        elif state == "single":
+            out.append(ch)
+            if ch == "'":
+                state = None
+            i += 1
+        elif state == "ansi":
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == "'":
+                state = None
+            i += 1
+        elif state == "double":
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == '"':
+                state = None
+            i += 1
+    return "".join(out)
+
+
 def _dequoted_variants(text: str) -> list[str]:
     import shlex
 
     variants = [text]
     try:
-        toks = shlex.split(text, comments=True)
+        toks = shlex.split(_strip_posix_shell_comments(text), comments=False)
         if toks:
             variants.extend(toks)
             variants.append(" ".join(toks))
@@ -1626,16 +1704,24 @@ def _agent_env_mutation_reason(text: str, tokens: list[str] | None = None) -> st
     for variant in _dequoted_variants(text):
         for marker in AGENT_ENV_MARKERS:
             if re.search(
-                rf"(?:\b{marker}\s*=|\bunset\b[^\n;|&]*\b{marker}\b|(?<!\S)(?:-u\s*{marker}|--unset(?:=|\s+){marker})\b)",
+                rf"(?:\b{marker}\s*=|\bunset\b[^\n;|&]*\b{marker}\b|(?<!\S)(?:-[A-Za-z]*u\s*{marker}|--unset(?:=|\s+){marker})\b)",
                 variant,
             ):
                 return f"unsetting or mutating agent marker ${marker} is forbidden"
     if tokens:
         for idx, tok in enumerate(tokens):
             for marker in AGENT_ENV_MARKERS:
-                if tok.startswith(f"{marker}=") or tok in {f"-u{marker}", f"--unset={marker}"}:
+                if (
+                    tok.startswith(f"{marker}=")
+                    or tok == f"--unset={marker}"
+                    or re.match(rf"^-[A-Za-z]*u{re.escape(marker)}$", tok)
+                ):
                     return f"unsetting or mutating agent marker ${marker} is forbidden"
-                if tok in {"-u", "--unset"} and idx + 1 < len(tokens) and tokens[idx + 1] == marker:
+                if (
+                    (tok == "--unset" or re.match(r"^-[A-Za-z]*u$", tok))
+                    and idx + 1 < len(tokens)
+                    and tokens[idx + 1] == marker
+                ):
                     return f"unsetting or mutating agent marker ${marker} is forbidden"
     return None
 
@@ -1655,15 +1741,13 @@ def protected_path_reason(text: str, *, allow_repo_source: bool = True) -> str |
     if marker_err:
         return marker_err
 
-    for env_lit in (
-        "DD_TEST_INTEGRITY_DIR",
-        "CLAUDE_TEAM_EVIDENCE_DIR",
-        "AGY_ROLE_STATE_DIR",
-        "TEAM_LOOP_STATE_DIR",
-        "DD_TEST_INTEGRITY_BASE",
-    ):
-        if re.search(rf"(?:\$\{{?{env_lit}\}}?\b|\b{env_lit}\s*=|\bunset\s+{env_lit}\b)", text):
-            return f"access to protected state variable ${env_lit} is forbidden"
+    for variant in _dequoted_variants(text):
+        for env_lit in _PROTECTED_STATE_ENV_VARS:
+            if re.search(
+                rf"(?:\$\{{?{env_lit}\}}?\b|\b{env_lit}\s*=|\bunset\b[^\n;|&]*\b{env_lit}\b|(?<!\S)(?:-[A-Za-z]*u\s*{env_lit}|--unset(?:=|\s+){env_lit})\b)",
+                variant,
+            ):
+                return f"access to protected state variable ${env_lit} is forbidden"
 
     prefixes = _protected_prefixes()
     for variant in _dequoted_variants(text):
@@ -1738,15 +1822,46 @@ def check_edit_intent(
     return findings
 
 
-def _extract_verification_invocations(tokens: list[str]) -> tuple[bool, list[tuple[str, str | None, list[str]]]]:
-    """Return (is_verif, [(kind, cmd_cwd, inner_cmd), ...]) across ``verification.py`` calls in ``tokens``."""
+_VERIF_MODULES: frozenset[str] = frozenset({"verification", "hooks.verification"})
+_VERIF_KINDS: frozenset[str] = frozenset({"test", "typecheck", "lint", "build", "check"})
+_MAX_ENV_S_EXPANSIONS = 4
+
+
+def _verif_entrypoint_rest(tokens: list[str], idx: int) -> int | None:
+    """Return the index after a ``verification.py`` or ``python -m [hooks.]verification`` entrypoint."""
+    tok = tokens[idx]
+    base = tok.replace("\\", "/").rsplit("/", 1)[-1]
+    if base == "verification.py":
+        return idx + 1
+    has_py = any(
+        (b := t.replace("\\", "/").rsplit("/", 1)[-1]) in _PY_BINS or b.startswith("python3.")
+        for t in tokens[:idx]
+    )
+    if not has_py:
+        return None
+    if tok == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] in _VERIF_MODULES:
+        return idx + 2
+    if tok.startswith("-") and not tok.startswith("--") and "m" in tok[1:]:
+        before_m, after_m = tok[1:].split("m", 1)
+        if re.fullmatch(r"[IBusEOS]*", before_m):
+            if after_m in _VERIF_MODULES:
+                return idx + 1
+            if after_m == "" and idx + 1 < len(tokens) and tokens[idx + 1] in _VERIF_MODULES:
+                return idx + 2
+    return None
+
+
+def _extract_verification_invocations(
+    tokens: list[str],
+) -> tuple[bool, list[tuple[str, str | None, list[str]]], str | None]:
+    """Return (is_verif, [(kind, cmd_cwd, inner_cmd), ...], error_reason) across verification calls."""
     is_verif = False
     invocations: list[tuple[str, str | None, list[str]]] = []
-    for idx, tok in enumerate(tokens):
-        base = tok.replace("\\", "/").rsplit("/", 1)[-1]
-        if base != "verification.py":
+    for idx in range(len(tokens)):
+        rest_idx = _verif_entrypoint_rest(tokens, idx)
+        if rest_idx is None:
             continue
-        rest = tokens[idx + 1 :]
+        rest = tokens[rest_idx:]
         if not rest or rest[0] not in {"run", "finalize", "show"}:
             continue
         is_verif = True
@@ -1758,29 +1873,36 @@ def _extract_verification_invocations(tokens: list[str]) -> tuple[bool, list[tup
         inner: list[str] = []
         i = 1
         while i < len(rest):
-            if rest[i] == "--kind" and i + 1 < len(rest):
+            opt = rest[i]
+            if opt == "--kind":
+                if i + 1 >= len(rest):
+                    return True, invocations, "missing argument for '--kind' in verification.py run (fail-closed)"
                 kind = rest[i + 1]
                 i += 2
-            elif rest[i].startswith("--kind="):
-                kind = rest[i].split("=", 1)[1]
+            elif opt.startswith("--kind="):
+                kind = opt.split("=", 1)[1]
                 i += 1
-            elif rest[i] == "--cwd" and i + 1 < len(rest):
+            elif opt == "--cwd":
+                if i + 1 >= len(rest):
+                    return True, invocations, "missing argument for '--cwd' in verification.py run (fail-closed)"
                 cmd_cwd = rest[i + 1]
                 i += 2
-            elif rest[i].startswith("--cwd="):
-                cmd_cwd = rest[i].split("=", 1)[1]
+            elif opt.startswith("--cwd="):
+                cmd_cwd = opt.split("=", 1)[1]
                 i += 1
-            elif rest[i] == "--":
+            elif opt == "--":
                 inner = rest[i + 1 :]
                 break
-            elif not rest[i].startswith("-"):
+            elif not opt.startswith("-") or opt == "-":
                 inner = rest[i:]
                 break
             else:
-                i += 1
+                return True, invocations, f"unrecognized option '{opt}' in verification.py run (fail-closed)"
+        if kind not in _VERIF_KINDS:
+            return True, invocations, f"invalid --kind '{kind}' in verification.py run (fail-closed)"
         if inner:
             invocations.append((kind, cmd_cwd, inner))
-    return is_verif, invocations
+    return is_verif, invocations, None
 
 
 _MAX_CMD_INTENT_DEPTH = 5
@@ -1800,6 +1922,19 @@ _INLINE_WRITE_RE = re.compile(
 )
 
 
+_COMPOUND_PREFIX_TOKENS: frozenset[str] = frozenset({"{", "}", "(", ")", "!", "then", "do", "else", "elif"})
+
+
+def _check_var_mutation(var: str, *, check_hazardous: bool) -> str | None:
+    if var in AGENT_ENV_MARKERS:
+        return f"unsetting or mutating agent marker ${var} is forbidden"
+    if var in _PROTECTED_STATE_ENV_VARS:
+        return f"access to protected state variable ${var} is forbidden"
+    if check_hazardous and var in _HAZARDOUS_ENV_VARS:
+        return var
+    return None
+
+
 def _consume_wrapper_tokens(
     command: list[str],
     *,
@@ -1815,15 +1950,19 @@ def _consume_wrapper_tokens(
 
     tokens = list(command)
     consumed: list[str] = []
+    s_expansions = 0
     while tokens:
         tok = tokens[0]
+        if tok in _COMPOUND_PREFIX_TOKENS:
+            consumed.append(tokens.pop(0))
+            continue
         head = tok.replace("\\", "/").rsplit("/", 1)[-1]
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             consumed.append(tokens.pop(0))
-            if check_hazardous:
-                var = tok.split("=", 1)[0]
-                if var in _HAZARDOUS_ENV_VARS:
-                    return consumed, tokens, var
+            var = tok.split("=", 1)[0]
+            err = _check_var_mutation(var, check_hazardous=check_hazardous)
+            if err is not None:
+                return consumed, tokens, err
             continue
         if head not in _WRAPPER_PREFIXES and not (allow_sudo and head == "sudo"):
             break
@@ -1835,55 +1974,109 @@ def _consume_wrapper_tokens(
                 if opt == "--":
                     consumed.append(tokens.pop(0))
                     break
+                if opt == "-":
+                    consumed.append(tokens.pop(0))
+                    continue
                 if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", opt):
                     consumed.append(tokens.pop(0))
-                    if check_hazardous:
-                        var = opt.split("=", 1)[0]
-                        if var in _HAZARDOUS_ENV_VARS:
-                            return consumed, tokens, var
+                    var = opt.split("=", 1)[0]
+                    err = _check_var_mutation(var, check_hazardous=check_hazardous)
+                    if err is not None:
+                        return consumed, tokens, err
                     continue
+                if not opt.startswith("-"):
+                    break
+                consumed.append(tokens.pop(0))
+                if opt.startswith("--"):
+                    if opt in {"--split-string"} or opt.startswith("--split-string="):
+                        if reject_env_s:
+                            return consumed, tokens, "env -S"
+                        if opt == "--split-string":
+                            if not tokens:
+                                break
+                            s_val = tokens.pop(0)
+                            consumed.append(s_val)
+                        else:
+                            s_val = opt.split("=", 1)[1]
+                        s_expansions += 1
+                        if s_expansions > _MAX_ENV_S_EXPANSIONS:
+                            return consumed, tokens, "nested env -S exceeds maximum expansion depth (fail-closed)"
+                        try:
+                            split_toks = shlex.split(s_val)
+                        except ValueError as exc:
+                            return consumed, tokens, f"unparseable env -S payload (fail-closed): {exc}"
+                        tokens = split_toks + tokens
+                    elif opt == "--unset":
+                        if tokens:
+                            var = tokens.pop(0)
+                            consumed.append(var)
+                            err = _check_var_mutation(var, check_hazardous=check_hazardous)
+                            if err is not None:
+                                return consumed, tokens, err
+                    elif opt.startswith("--unset="):
+                        var = opt.split("=", 1)[1]
+                        err = _check_var_mutation(var, check_hazardous=check_hazardous)
+                        if err is not None:
+                            return consumed, tokens, err
+                    elif opt in {"--chdir", "--argv0"}:
+                        if tokens:
+                            consumed.append(tokens.pop(0))
+                    continue
+
+                flags = opt[1:]
+                fi = 0
+                while fi < len(flags):
+                    ch = flags[fi]
+                    if ch == "S":
+                        if reject_env_s:
+                            return consumed, tokens, "env -S"
+                        s_val = flags[fi + 1 :]
+                        if not s_val:
+                            if not tokens:
+                                break
+                            s_val = tokens.pop(0)
+                            consumed.append(s_val)
+                        s_expansions += 1
+                        if s_expansions > _MAX_ENV_S_EXPANSIONS:
+                            return consumed, tokens, "nested env -S exceeds maximum expansion depth (fail-closed)"
+                        try:
+                            split_toks = shlex.split(s_val)
+                        except ValueError as exc:
+                            return consumed, tokens, f"unparseable env -S payload (fail-closed): {exc}"
+                        tokens = split_toks + tokens
+                        break
+                    if ch == "u":
+                        var = flags[fi + 1 :]
+                        if not var and tokens:
+                            var = tokens.pop(0)
+                            consumed.append(var)
+                        if var:
+                            err = _check_var_mutation(var, check_hazardous=check_hazardous)
+                            if err is not None:
+                                return consumed, tokens, err
+                        break
+                    if ch in {"C", "a", "f"}:
+                        if fi + 1 >= len(flags) and tokens:
+                            consumed.append(tokens.pop(0))
+                        break
+                    fi += 1
+        elif head == "exec":
+            while tokens:
+                opt = tokens[0]
+                if opt == "--":
+                    consumed.append(tokens.pop(0))
+                    break
                 if not opt.startswith("-") or opt == "-":
                     break
                 consumed.append(tokens.pop(0))
-                if (
-                    opt in {"-S", "--split-string"}
-                    or (opt.startswith("-S") and len(opt) > 2)
-                    or opt.startswith("--split-string=")
-                ):
-                    if reject_env_s:
-                        return consumed, tokens, "env -S"
-                    if opt in {"-S", "--split-string"}:
-                        if not tokens:
-                            break
-                        s_val = tokens.pop(0)
-                        consumed.append(s_val)
-                    elif opt.startswith("--split-string="):
-                        s_val = opt.split("=", 1)[1]
-                    else:
-                        s_val = opt[2:]
-                    try:
-                        split_toks = shlex.split(s_val)
-                    except ValueError as exc:
-                        return consumed, tokens, f"unparseable env -S payload (fail-closed): {exc}"
-                    tokens = split_toks + tokens
-                    break
-                if opt in {"-u", "--unset"}:
-                    if tokens:
-                        var = tokens.pop(0)
-                        consumed.append(var)
-                        if check_hazardous and var in _HAZARDOUS_ENV_VARS:
-                            return consumed, tokens, var
-                elif opt.startswith("--unset="):
-                    var = opt.split("=", 1)[1]
-                    if check_hazardous and var in _HAZARDOUS_ENV_VARS:
-                        return consumed, tokens, var
-                elif opt.startswith("-u") and len(opt) > 2:
-                    var = opt[2:]
-                    if check_hazardous and var in _HAZARDOUS_ENV_VARS:
-                        return consumed, tokens, var
-                elif opt in {"-C", "--chdir"}:
-                    if tokens:
-                        consumed.append(tokens.pop(0))
+                flags = opt[1:]
+                fi = 0
+                while fi < len(flags):
+                    if flags[fi] == "a":
+                        if fi + 1 >= len(flags) and tokens:
+                            consumed.append(tokens.pop(0))
+                        break
+                    fi += 1
         elif head == "timeout":
             while tokens:
                 opt = tokens[0]
@@ -1949,31 +2142,31 @@ def _consume_wrapper_tokens(
 
 def _strip_direct_verification_prefix(
     tokens: list[str],
-) -> tuple[bool, list[str], list[str], list[tuple[str, str | None, list[str]]]]:
+) -> tuple[bool, list[str], list[str], list[tuple[str, str | None, list[str]]], str | None]:
     """If ``tokens`` is a direct ``[wrapper...] [python [flags]] .../verification.py <subcmd> ...`` call,
-    return ``(True, prefix_tokens, payload_tokens_after_script, invocations)``."""
+    return ``(True, prefix_tokens, payload_tokens_after_script, invocations, error_reason)``."""
     if not tokens:
-        return False, [], [], []
+        return False, [], [], [], None
     prefix_tokens, rem, err = _consume_wrapper_tokens(tokens, allow_sudo=True)
     if err is not None or not rem:
-        return False, [], [], []
+        return False, [], [], [], err
     head = rem[0].replace("\\", "/").rsplit("/", 1)[-1]
-    verif_idx: int | None = None
+    rest_idx: int | None = None
     if head == "verification.py":
-        verif_idx = 0
+        rest_idx = 1
     elif head in _PY_BINS or head.startswith("python3."):
         idx = 1
-        while idx < len(rem) and rem[idx] in _SAFE_PY_VERIF_FLAGS:
+        while idx < len(rem) and (rem[idx] in _SAFE_PY_VERIF_FLAGS or re.fullmatch(r"-[IBusEOS]+", rem[idx])):
             idx += 1
-        if idx < len(rem) and rem[idx].replace("\\", "/").rsplit("/", 1)[-1] == "verification.py":
-            verif_idx = idx
-    if verif_idx is None:
-        return False, [], [], []
-    rest = rem[verif_idx + 1 :]
+        if idx < len(rem):
+            rest_idx = _verif_entrypoint_rest(rem, idx)
+    if rest_idx is None:
+        return False, [], [], [], None
+    rest = rem[rest_idx:]
     if not rest or rest[0] not in {"run", "finalize", "show"}:
-        return False, [], [], []
-    _, invocations = _extract_verification_invocations([rem[verif_idx], *rest])
-    return True, prefix_tokens, rest, invocations
+        return False, [], [], [], None
+    _, invocations, verif_err = _extract_verification_invocations(rem)
+    return True, prefix_tokens, rest, invocations, verif_err
 
 
 def _targets_test_or_config(tok: str, root: str | None) -> bool:
@@ -2009,25 +2202,100 @@ def _targets_test_or_config(tok: str, root: str | None) -> bool:
     return False
 
 
+_GROUPING_SHELL_OPS: frozenset[str] = frozenset({"(", ")", "{", "}"})
+_SPLIT_SHELL_OPS: frozenset[str] = frozenset(
+    {";", "&&", "||", "|", "|&", "&", "\n", ";;", ";&", ";;&"} | _GROUPING_SHELL_OPS
+)
+_ANSI_C_SIMPLE_ESCAPES: dict[str, str] = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+
+
+def _decode_ansi_c_string(raw: str) -> str:
+    """Decode bash ANSI-C ``$'...'`` escape sequences."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        esc = raw[i + 1]
+        if esc in _ANSI_C_SIMPLE_ESCAPES:
+            out.append(_ANSI_C_SIMPLE_ESCAPES[esc])
+            i += 2
+        elif esc == "x":
+            m = re.match(r"([0-9a-fA-F]{1,2})", raw[i + 2 :])
+            if m:
+                out.append(chr(int(m.group(1), 16)))
+                i += 2 + len(m.group(1))
+            else:
+                out.append("\\x")
+                i += 2
+        elif esc == "u":
+            m = re.match(r"([0-9a-fA-F]{1,4})", raw[i + 2 :])
+            if m:
+                out.append(chr(int(m.group(1), 16)))
+                i += 2 + len(m.group(1))
+            else:
+                out.append("\\u")
+                i += 2
+        elif esc == "U":
+            m = re.match(r"([0-9a-fA-F]{1,8})", raw[i + 2 :])
+            if m and int(m.group(1), 16) <= 0x10FFFF:
+                out.append(chr(int(m.group(1), 16)))
+                i += 2 + len(m.group(1))
+            else:
+                out.append("\\U")
+                i += 2
+        elif esc in "01234567":
+            m = re.match(r"([0-7]{1,3})", raw[i + 1 :])
+            assert m is not None
+            out.append(chr(int(m.group(1), 8) & 0xFF))
+            i += 1 + len(m.group(1))
+        elif esc == "c" and i + 2 < n:
+            out.append(chr(ord(raw[i + 2]) & 0x1F))
+            i += 3
+        else:
+            out.append(esc)
+            i += 2
+    return "".join(out)
+
+
 def _split_shell_subcommands_with_ops(command_text: str) -> tuple[list[list[str]], list[str], str]:
     import shlex
 
-    lex = shlex.shlex(command_text, posix=True, punctuation_chars=True)
-    lex.commenters = "#"
+    lex = shlex.shlex(_strip_posix_shell_comments(command_text), posix=True, punctuation_chars=True)
+    lex.commenters = ""
+    lex.whitespace = " \t\r"
     tokens = list(lex)
     groups: list[list[str]] = []
     seps: list[str] = []
     cur: list[str] = []
     pending_sep = ""
     for tok in tokens:
-        if tok in {";", "&&", "||", "|", "&", "\n", "(", ")"}:
+        if tok in _SPLIT_SHELL_OPS:
             if cur:
                 if groups:
                     seps.append(pending_sep)
                 groups.append(cur)
                 cur = []
-                pending_sep = tok if tok not in {"(", ")"} else ""
-            elif tok not in {"(", ")"} and not pending_sep:
+                pending_sep = "" if tok in _GROUPING_SHELL_OPS else tok
+            elif tok not in _GROUPING_SHELL_OPS and (not pending_sep or pending_sep in {";", "\n"}):
                 pending_sep = tok
         else:
             cur.append(tok)
@@ -2045,9 +2313,9 @@ def _split_shell_subcommands(command_text: str) -> list[list[str]]:
 
 
 def _has_verif_run_or_finalize(sub_tokens: list[str]) -> bool:
-    for idx, tok in enumerate(sub_tokens):
-        base = tok.replace("\\", "/").rsplit("/", 1)[-1]
-        if base == "verification.py" and idx + 1 < len(sub_tokens) and sub_tokens[idx + 1] in {"run", "finalize"}:
+    for idx in range(len(sub_tokens)):
+        rest_idx = _verif_entrypoint_rest(sub_tokens, idx)
+        if rest_idx is not None and rest_idx < len(sub_tokens) and sub_tokens[rest_idx] in {"run", "finalize"}:
             return True
     return False
 
@@ -2059,6 +2327,11 @@ def _verif_chain_masking_reason(
     start_idx: int,
 ) -> str | None:
     """Return a denial reason if a verification command's exit status is masked downstream."""
+    for idx, tok in enumerate(groups[start_idx]):
+        if _verif_entrypoint_rest(groups[start_idx], idx) is not None:
+            break
+        if tok == "!":
+            return "negating verification commands with '!' masks exit status"
     if trailing_sep == "&":
         return "backgrounding verification commands with '&' masks exit status"
     for j in range(start_idx, len(groups) - 1):
@@ -2066,7 +2339,7 @@ def _verif_chain_masking_reason(
         next_sub = groups[j + 1]
         if sep == "&":
             return "backgrounding verification commands with '&' masks exit status"
-        if sep == "|":
+        if sep in {"|", "|&"}:
             return "piping verification commands masks exit status"
         unwrapped = _unwrap_command(next_sub)
         next_head = unwrapped[0].replace("\\", "/").rsplit("/", 1)[-1] if unwrapped else ""
@@ -2096,26 +2369,52 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _dept
 
     head = cmd_toks[0].replace("\\", "/").rsplit("/", 1)[-1]
 
-    # Recursively inspect shell -c (including combined short flags like -lc) and eval payloads.
+    # Recursively inspect shell -c (including combined short flags like -lc, `-c --`, `-c -e`, `$'...'`) and eval payloads.
     if head in {"sh", "bash", "dash", "zsh", "ksh", "fish"}:
-        for i_s, tok in enumerate(cmd_toks[1:], start=1):
-            if tok == "--":
+        found_c = False
+        in_opts = True
+        i_s = 1
+        payload: str | None = None
+        while i_s < len(cmd_toks):
+            tok = cmd_toks[i_s]
+            if not found_c:
+                if tok == "--":
+                    break
+                if tok in {"-o", "+o"}:
+                    i_s += 2
+                    continue
+                if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                    found_c = True
+                    i_s += 1
+                    continue
+                if tok.startswith(("-", "+")) and tok != "-":
+                    i_s += 1
+                    continue
                 break
-            payload: str | None = None
-            if tok == "-c" and i_s + 1 < len(cmd_toks):
-                payload = cmd_toks[i_s + 1]
-            elif tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
-                if i_s + 1 < len(cmd_toks):
-                    payload = cmd_toks[i_s + 1]
-                elif tok.startswith("-c") and len(tok) > 2:
-                    payload = tok[2:]
-            if payload is not None:
-                if _depth >= _MAX_CMD_INTENT_DEPTH:
-                    return "nested shell '-c' command exceeds maximum inspection depth (fail-closed)"
-                sub_err = check_command_intent(payload, root, _depth=_depth + 1)
-                if sub_err:
-                    return sub_err
-                break
+            if in_opts:
+                if tok == "--":
+                    in_opts = False
+                    i_s += 1
+                    continue
+                if tok in {"-o", "+o"}:
+                    i_s += 2
+                    continue
+                if tok.startswith(("-", "+")) and tok != "-":
+                    i_s += 1
+                    continue
+            if tok == "$" and i_s + 1 < len(cmd_toks):
+                payload = _decode_ansi_c_string(cmd_toks[i_s + 1])
+            elif tok.startswith("$'") and tok.endswith("'") and len(tok) >= 3:
+                payload = _decode_ansi_c_string(tok[2:-1])
+            else:
+                payload = tok
+            break
+        if payload is not None:
+            if _depth >= _MAX_CMD_INTENT_DEPTH:
+                return "nested shell '-c' command exceeds maximum inspection depth (fail-closed)"
+            sub_err = check_command_intent(payload, root, _depth=_depth + 1)
+            if sub_err:
+                return sub_err
     elif head == "eval":
         eval_args = cmd_toks[2:] if cmd_toks[1:2] == ["--"] else cmd_toks[1:]
         if eval_args:
@@ -2128,13 +2427,17 @@ def _check_subcommand_mutation(sub_tokens: list[str], root: str | None, *, _dept
     # Check inline python -c / node -e / ruby -e / perl -e writes/deletes.
     if head in _PY_BINS or head.startswith("python3."):
         for i_c, tok in enumerate(cmd_toks[1:], start=1):
+            if tok == "--":
+                break
             code = ""
             if tok == "-c" and i_c + 1 < len(cmd_toks):
                 code = cmd_toks[i_c + 1]
-            elif (tok.startswith("-c") and len(tok) > 2) or (
-                tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and i_c + 1 < len(cmd_toks)
-            ):
-                code = tok[2:] if tok.startswith("-c") and len(tok) > 2 else cmd_toks[i_c + 1]
+            elif tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                after_c = tok.split("c", 1)[1]
+                if after_c:
+                    code = after_c
+                elif i_c + 1 < len(cmd_toks):
+                    code = cmd_toks[i_c + 1]
             if code and _INLINE_WRITE_RE.search(code):
                 prot = protected_path_reason(code, allow_repo_source=True)
                 if prot:
@@ -2320,8 +2623,9 @@ def check_command_intent(command: str, root: str | None = None, *, _depth: int =
         if _OVERRIDE_CMD_RE.search(variant):
             return "agent shells cannot invoke grant-override or revoke-override"
 
+    stripped_command = _strip_posix_shell_comments(command)
     try:
-        tokens = shlex.split(command, comments=True)
+        tokens = shlex.split(stripped_command, comments=False)
     except ValueError as exc:
         return f"unparseable shell command (fail-closed): {exc}"
 
@@ -2329,10 +2633,14 @@ def check_command_intent(command: str, root: str | None = None, *, _depth: int =
     if marker_err:
         return marker_err
 
-    has_shell_meta = bool(_DISALLOWED_SHELL_CHARS_RE.search(command))
-    is_direct_verif, prefix_tokens, verif_rest, direct_invocations = _strip_direct_verification_prefix(tokens)
+    has_shell_meta = bool(_DISALLOWED_SHELL_CHARS_RE.search(stripped_command))
+    is_direct_verif, prefix_tokens, verif_rest, direct_invocations, direct_verif_err = _strip_direct_verification_prefix(tokens)
+    if direct_verif_err:
+        return direct_verif_err
 
     if not has_shell_meta and is_direct_verif:
+        if "!" in prefix_tokens:
+            return "negating verification commands with '!' masks exit status"
         verif_err = _validate_verif_invocations(direct_invocations, root, prefix_tokens=prefix_tokens, _depth=_depth)
         if verif_err:
             return verif_err
@@ -2355,7 +2663,9 @@ def check_command_intent(command: str, root: str | None = None, *, _depth: int =
         return f"unparseable shell command (fail-closed): {exc}"
     verif_invocations: list[tuple[str, str | None, list[str]]] = []
     for sub_idx, sub in enumerate(subcmds):
-        _, sub_invs = _extract_verification_invocations(sub)
+        _, sub_invs, sub_verif_err = _extract_verification_invocations(sub)
+        if sub_verif_err:
+            return sub_verif_err
         verif_invocations.extend(sub_invs)
         if sub_invs or _has_verif_run_or_finalize(sub):
             mask_err = _verif_chain_masking_reason(subcmds, sub_seps, trailing_sep, sub_idx)
@@ -2376,13 +2686,14 @@ def check_command_intent(command: str, root: str | None = None, *, _depth: int =
 # Test Command Validation & Output Parsing
 # ---------------------------------------------------------------------------
 
-_WRAPPER_PREFIXES: frozenset[str] = frozenset({"env", "command", "nohup", "nice", "time", "timeout"})
+_WRAPPER_PREFIXES: frozenset[str] = frozenset({"env", "command", "nohup", "nice", "time", "timeout", "exec"})
 _TRIVIAL_COMMANDS: frozenset[str] = frozenset(
     {"true", ":", "false", "echo", "printf", "pwd", "ls", "cat", "exit", "sleep", "yes", "test", "noop"}
 )
 _SHELL_NAMES: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "fish", "ksh", "eval"})
 _MASKING_RE = re.compile(
-    r"(?:\|\|\s*(?:true\b|:|echo\b|exit\s+0\b)|;\s*(?:true\b|:|exit\s+0\b)|&&\s*(?:true\b|:)|(?<!\|)\|(?!\|)\s*(?:true\b|:|cat\b|echo\b|exit\s+0\b))"
+    r"(?:^|(?:&&|\|\||[;|&({])\s*)!\s+"
+    r"|(?:\|\|\s*(?:true\b|:|echo\b|exit\s+0\b)|;\s*(?:true\b|:|exit\s+0\b)|&&\s*(?:true\b|:)|(?<!\|)\|&?(?!\|)\s*(?:true\b|:|cat\b|echo\b|exit\s+0\b))"
 )
 _PY_BINS: frozenset[str] = frozenset({"python", "python3", "py"})
 _PYTEST_BAD_FLAGS: frozenset[str] = frozenset(
@@ -2497,8 +2808,11 @@ def _count_test_files(root: str) -> int:
     return count
 
 
-def _split_flag_token(tok: str) -> tuple[str, str | None]:
-    """Normalize `--flag=val` and attached short flags like `-kfoo` into `(flag, inline_val)`."""
+_SHORT_ARG_FLAGS: frozenset[str] = frozenset({"k", "m", "o", "c", "t", "g", "p", "s", "f"})
+
+
+def _split_flag_token(tok: str, short_flags: frozenset[str] | None = None) -> tuple[str, str | None]:
+    """Normalize `--flag=val`, attached short flags like `-kfoo`, and clustered `-qkfoo` into `(flag, inline_val)`."""
     if tok.startswith("--"):
         if "=" in tok:
             flag, val = tok.split("=", 1)
@@ -2511,9 +2825,18 @@ def _split_flag_token(tok: str) -> tuple[str, str | None]:
             lhs, rhs = tok.split("=", 1)
             if lhs in _GO_BAD_FLAGS:
                 return lhs, rhs
-        short = tok[:2]
-        if short in {"-k", "-m", "-o", "-c", "-t", "-g", "-p", "-s", "-f"}:
-            return short, tok[3:] if tok[2] == "=" else tok[2:]
+        targets = _SHORT_ARG_FLAGS if short_flags is None else short_flags
+        m = re.match(r"^-([A-Za-z]+)", tok)
+        if m:
+            letters = m.group(1)
+            for idx, ch in enumerate(letters):
+                if ch in targets:
+                    rest = tok[1 + idx + 1 :]
+                    if not rest:
+                        return f"-{ch}", None
+                    if rest.startswith("="):
+                        return f"-{ch}", rest[1:]
+                    return f"-{ch}", rest
         if "=" in tok:
             flag, val = tok.split("=", 1)
             return flag, val
@@ -2556,7 +2879,9 @@ def validate_test_command(command: list[str], root: str) -> dict:
     head = unwrapped[0].replace("\\", "/").rsplit("/", 1)[-1]
     if head in _TRIVIAL_COMMANDS:
         return {"ok": False, "reason": f"trivial non-test command '{head}' cannot verify tests", "runner": head, "scoped": False, "has_tests": True}
-    if head in _SHELL_NAMES and ("-c" in unwrapped or any(t.startswith("-") and "c" in t for t in unwrapped[1:3])):
+    if head in _SHELL_NAMES and any(
+        t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]) for t in unwrapped[1:]
+    ):
         return {"ok": False, "reason": f"shell wrapper '{head} -c' cannot be used as test command", "runner": head, "scoped": False, "has_tests": True}
 
     runner = _detect_runner(unwrapped)
@@ -2581,8 +2906,13 @@ def validate_test_command(command: list[str], root: str) -> dict:
             break
 
     # Check filtering/skipping flags per runner
+    runner_short_flags: frozenset[str] | None = None
+    if runner == "pytest":
+        runner_short_flags = frozenset({"k", "m", "o", "c", "p"})
+    elif runner == "unittest":
+        runner_short_flags = frozenset({"k", "p", "s"})
     for i_tok, tok in enumerate(runner_args):
-        flag, inline_val = _split_flag_token(tok)
+        flag, inline_val = _split_flag_token(tok, short_flags=runner_short_flags)
         if runner == "pytest" and flag in _PYTEST_BAD_FLAGS:
             return {"ok": False, "reason": f"test-filtering/skipping flag '{flag}' is disallowed", "runner": runner, "scoped": True, "has_tests": True}
         if runner == "pytest" and flag in {"-o", "--override-ini"}:
@@ -2613,7 +2943,7 @@ def validate_test_command(command: list[str], root: str) -> dict:
     elif runner == "unittest":
         if runner_args and runner_args[0] == "discover":
             for i_u, tok_u in enumerate(runner_args):
-                u_flag, u_val = _split_flag_token(tok_u)
+                u_flag, u_val = _split_flag_token(tok_u, short_flags=frozenset({"k", "p", "s"}))
                 if u_flag in {"-p", "--pattern"}:
                     val = u_val if u_val is not None else (runner_args[i_u + 1] if i_u + 1 < len(runner_args) else "")
                     if val and val not in {"test*.py", "test_*.py"}:
@@ -2663,7 +2993,7 @@ _DEV_CHECK_STAGE_RE = re.compile(r"^\s*([a-z-]+)\s+(PASS|FAIL(?:\(\d+\))?)\s+\S+
 _DEV_CHECK_TOTAL_RE = re.compile(r"^\s*Total\s+(PASS|FAIL)\s+\S+\s*$", re.MULTILINE)
 _UNITTEST_RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\b", re.MULTILINE)
 _UNITTEST_TAIL_RE = re.compile(r"^(OK|FAILED)(?:\s*\(([^)]+)\))?\s*$", re.MULTILINE)
-_PYTEST_SUMMARY_RE = re.compile(r"=+\s*([^=\n]+?)\s+in\s+\d+(?:\.\d+)?s\s*=+")
+_PYTEST_SUMMARY_RE = re.compile(r"=+\s*([^=\n]+?)\s+in\s+\d+(?:\.\d+)?s(?:\s*\(\d+:\d+:\d+\))?\s*=+")
 _PYTEST_COUNT_RE = re.compile(r"(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed|deselected)\b")
 _JEST_TESTS_RE = re.compile(r"Tests:\s*(.+)")
 _MOCHA_PASS_RE = re.compile(r"(\d+)\s+passing\b")
@@ -2901,6 +3231,8 @@ def resolve_base_sha(root: str, explicit_base: str | None = None) -> str:
 
     git_root = _git_root(root)
     ref = (explicit_base or "").strip() or os.environ.get("DD_TEST_INTEGRITY_BASE", "").strip()
+    if "\x00" in ref:
+        raise TestIntegrityError("null byte in base commit reference")
     if not ref:
         branch = _git(git_root, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
         try:
@@ -2910,7 +3242,7 @@ def resolve_base_sha(root: str, explicit_base: str | None = None) -> str:
             raise TestIntegrityError(f"cannot resolve base commit 'HEAD': {detail.strip()}") from exc
         if not head_sha:
             raise TestIntegrityError("empty commit SHA resolved for 'HEAD'")
-        if branch and branch not in {"main", "master", "HEAD"}:
+        if branch and branch not in {"main", "master"}:
             for cand in ("origin/main", "main", "origin/master", "master"):
                 cand_proc = _git(git_root, "rev-parse", "--verify", f"{cand}^{{commit}}", check=False)
                 if cand_proc.returncode != 0:
@@ -2919,7 +3251,9 @@ def resolve_base_sha(root: str, explicit_base: str | None = None) -> str:
                 if mb_proc.returncode == 0:
                     mb = mb_proc.stdout.strip()
                     if mb and mb != head_sha:
-                        return mb
+                        is_anc = _git(git_root, "merge-base", "--is-ancestor", mb, "HEAD", check=False)
+                        if is_anc.returncode == 0:
+                            return mb
         return head_sha
 
     try:
