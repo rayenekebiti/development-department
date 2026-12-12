@@ -337,8 +337,10 @@ risky patterns on edits.
 | Hook | Event | Applies to | What it does |
 |------|-------|-----------|--------------|
 | `readonly_guard.py` | PreToolUse Bash, in the agent file | security-reviewer, code-reviewer, codebase-scout | Denies shell commands that write: file redirects, `sed -i`, `rm`/`mv`/`cp`, git writes, package installs, `--fix`/`--write`. Tests, linters and builds still run |
-| `evidence_gate.py` | SubagentStop | feature-builder, test-writer, auth-payments, boilerplate-renamer, frontend-ux | Requires actual `EVIDENCE` records with exit 0 on the current worktree; prose is not accepted, including on retries. A structured `VERIFICATION BLOCKED: <reason>` may return, but cannot be finalized |
-| `verification.py` | CLI + imported by gates | coding agents and team-lead | Executes commands, records real exit codes, hashes tracked and non-ignored untracked files, and finalizes evidence; optionally verifies GitHub CI on exact HEAD |
+| `test_integrity_guard.py` / `agy_test_integrity_guard.py` | PreToolUse | every session | Blocks test skipping/weakening, test-filter/masking flags, and hook, agent, settings, evidence, loop-state, or override-state tampering in real time |
+| `test_integrity.py` | imported by guards, gates, `verification.py`, and `tools/test_integrity.py` | every session | AST/diff test-weakening analyzer, test-command/count validator, and operator override store |
+| `evidence_gate.py` | SubagentStop | feature-builder, test-writer, auth-payments, boilerplate-renamer, frontend-ux | Requires actual `EVIDENCE` records with exit 0 on the current worktree and clean `test_integrity.check_diff`; prose is not accepted, including on retries. A structured `VERIFICATION BLOCKED: <reason>` may return, but cannot be finalized |
+| `verification.py` | CLI + imported by gates | coding agents and team-lead | Executes commands, validates test commands and runner counts (`--kind test`), hashes tracked and non-ignored untracked files, requires an unfiltered full-suite test run plus `test_integrity.check_diff` on `finalize`, and optionally verifies GitHub CI on exact HEAD |
 | `live_key_guard.py` | PreToolUse | every session | Blocks any tool call containing a Stripe live secret (`sk_live_`, `rk_live_`). Test keys and `pk_live_` pass |
 | `format_if_configured.py` | PostToolUse Edit/Write | every session | Formats the edited file only with what the project already has: its own `node_modules/.bin/prettier`, ruff if configured, `gofmt`, `rustfmt`. Never downloads anything |
 | `team_loop.py` | Stop + UserPromptSubmit | sessions that print STATUS lines | Bounded auto-continue plus validation of the finalization record |
@@ -385,12 +387,25 @@ gate fingerprints that reported isolated checkout rather than assuming the paren
 The evidence directory must be outside an untrusted agent's write control; otherwise these records are
 integrity aids, not tamper-proof evidence.
 
-After final reviews, bind all current checks together:
+After final reviews, `team-lead` or `code-reviewer` can inspect the branch diff for weakened tests with `tools/test_integrity.py check`, then bind all current checks together:
 
 ```bash
+python3 -I "$HOME"/.claude/tools/development-department/test_integrity.py check --base <base-sha>
 python3 -I "$HOME"/.claude/hooks/team/verification.py finalize --evidence <test-id> --evidence <lint-id>
 # FINALIZED: <id>
 ```
+
+### Test integrity and operator overrides
+
+- **Real-time guard (`PreToolUse`):** `test_integrity_guard.py` (and `agy_test_integrity_guard.py` in Antigravity) blocks edits that introduce test skips/xfails/`.only` markers, vacuous assertions, weakened checks, or config exclusions, rejects test-filter/masking flags in shell commands, and denies writes to installed hook, agent, settings, evidence, loop-state, or override-state paths.
+- **Runner and finalization checks:** `verification.py run --kind test` rejects trivial or filtered test commands (e.g., `-k`, `--ignore`, `--skip`, `|| true`) and records parsed runner counts (failing validation on `0` tests ran or skipped/xfailed tests). `verification.py finalize` requires an unfiltered full-suite test `EVIDENCE` record and passes `test_integrity.check_diff` against the base SHA.
+- **Intentional spec/test changes:** When an intentional spec change requires modifying or removing existing tests, agents pause with `STATUS: NEEDS YOU` and ask the human operator to grant a scoped override from an interactive terminal outside agent tools:
+
+```bash
+python3 -I tools/test_integrity.py grant-override --project . --files tests/example.py --reason "spec change: ..."
+```
+
+`grant-override` refuses non-TTY or agent-session environments and scopes the exemption to the bound project, base SHA, and listed files (use `tools/test_integrity.py status` or `revoke-override` to inspect or clear overrides).
 
 For enterprise acceptance, set `TEAM_REQUIRE_CI=1`, commit and push the feature branch after approval, then
 add `--require-ci`. This requires a clean worktree, checks executed on the same HEAD, and successful GitHub

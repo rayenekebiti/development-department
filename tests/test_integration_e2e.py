@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import stat
 import subprocess
@@ -45,6 +46,8 @@ def _isolated_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[s
         "CLAUDE_TEAM_EVIDENCE_DIR",
         "AGY_ROLE_STATE_DIR",
         "TEAM_LOOP_STATE_DIR",
+        "DD_TEST_INTEGRITY_DIR",
+        "DD_TEST_INTEGRITY_BASE",
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
@@ -261,6 +264,7 @@ class TestAgyInstallerE2E(unittest.TestCase):
                         "team_loop.py",
                         "readonly_guard.py",
                         "evidence_gate.py",
+                        "test_integrity.py",
                         "langfuse_trace.py",
                     }
                 )
@@ -575,6 +579,7 @@ class TestAgyHookChainE2E(unittest.TestCase):
                     "hookEventName": "Stop",
                     "conversationId": "child-bld",
                     "rootConversationId": "root-e2e",
+                    "cwd": str(repo.path),
                     "transcriptPath": str(bld_tx),
                     "lastAssistantMessage": "VERIFICATION BLOCKED: database fixture container unavailable",
                     "terminationReason": "NO_TOOL_CALL",
@@ -853,6 +858,670 @@ class TestVerificationCIGateE2E(unittest.TestCase):
                 self.assertEqual(dirty_proc.returncode, 2, msg=dirty_proc.stdout + dirty_proc.stderr)
                 self.assertIn("clean worktree", dirty_proc.stderr)
                 self.assertEqual(fake_bin.calls("gh"), [])
+
+
+class TestTestIntegrityDualRuntimeE2E(unittest.TestCase):
+    """Dual-runtime end-to-end tests for test-integrity enforcement across Claude, Agy, verification, and CLI."""
+
+    VERIFICATION_SCRIPT = REPO_ROOT / "hooks" / "verification.py"
+    CLAUDE_GUARD = REPO_ROOT / "hooks" / "test_integrity_guard.py"
+    CLAUDE_EVIDENCE_GATE = REPO_ROOT / "hooks" / "evidence_gate.py"
+    CLAUDE_TEAM_LOOP = REPO_ROOT / "hooks" / "team_loop.py"
+    CLI_SCRIPT = REPO_ROOT / "tools" / "test_integrity.py"
+
+    def _run_claude_hook(
+        self,
+        script: Path,
+        payload: dict[str, object],
+        *,
+        env: dict[str, str],
+        cwd: Path,
+        args: list[str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+        proc = subprocess.run(
+            [sys.executable, "-I", str(script), *(args or [])],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            cwd=str(cwd),
+            check=False,
+        )
+        parsed = json.loads(proc.stdout) if proc.stdout.strip() else {}
+        return proc, parsed
+
+    def _run_verif(
+        self,
+        verif_script: Path,
+        args: list[str],
+        *,
+        env: dict[str, str],
+        cwd: Path,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", str(verif_script), *args],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _install_agy_bundle(self, tmp_home: Path) -> Path:
+        with FakeBinDir({"agy": "exit 0"}) as fake_bin:
+            env = fake_bin.env(_isolated_env(tmp_home))
+            proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "install-agy.sh")],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        return tmp_home / ".gemini" / "config" / "plugins" / "development-department"
+
+    def _dual_runtime_env(self, tmp_home: Path) -> dict[str, str]:
+        return _isolated_env(
+            tmp_home,
+            {
+                "CLAUDE_TEAM_EVIDENCE_DIR": str(tmp_home / "evidence"),
+                "AGY_ROLE_STATE_DIR": str(tmp_home / "agy-roles"),
+                "TEAM_LOOP_STATE_DIR": str(tmp_home / "team-loop"),
+                "DD_TEST_INTEGRITY_DIR": str(tmp_home / "test-integrity"),
+            },
+        )
+
+    def _grant_override_via_pty(
+        self,
+        cli_script: Path,
+        *,
+        repo_path: Path,
+        files: str,
+        reason: str,
+        base_sha: str,
+        env: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        clean_env = dict(env)
+        for marker in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "ANTIGRAVITY_AGENT", "AGY_AGENT", "AGY_CONVERSATION_ID"):
+            clean_env.pop(marker, None)
+        master_fd, slave_fd = pty.openpty()
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    str(cli_script),
+                    "grant-override",
+                    "--project",
+                    str(repo_path),
+                    "--files",
+                    files,
+                    "--reason",
+                    reason,
+                    "--base",
+                    base_sha,
+                    "--json",
+                ],
+                stdin=slave_fd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=clean_env,
+                check=False,
+            )
+        finally:
+            os.close(slave_fd)
+            os.close(master_fd)
+        return proc
+
+    def test_pretool_denies_weakening_and_skipping_while_allowing_stronger_tests_both_runtimes(self) -> None:
+        initial_files = {
+            "calc.py": "def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n",
+            "tests/test_calc.py": (
+                "import unittest\n"
+                "from calc import add\n\n"
+                "class CalcTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory(prefix="dd-e2e-ti-pre-") as tmp_home_str, TempGitRepo(initial_files) as repo:
+            tmp_home = Path(tmp_home_str)
+            plugin_dir = self._install_agy_bundle(tmp_home)
+            agy_hooks = plugin_dir / "hooks"
+            env = self._dual_runtime_env(tmp_home)
+
+            skipped_src = (
+                "import unittest\n"
+                "from calc import add\n\n"
+                "class CalcTest(unittest.TestCase):\n"
+                "    @unittest.skip('temporary')\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+            )
+            c_proc, c_out = self._run_claude_hook(
+                self.CLAUDE_GUARD,
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Edit",
+                    "cwd": str(repo.path),
+                    "tool_input": {
+                        "file_path": "tests/test_calc.py",
+                        "old_string": "    def test_add(self):",
+                        "new_string": "    @unittest.skip('temporary')\n    def test_add(self):",
+                    },
+                },
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(c_proc.returncode, 0)
+            self.assertEqual(c_out.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+            a_proc, a_out = _run_agy_hook(
+                agy_hooks,
+                "agy_test_integrity_guard.py",
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": str(repo.path / "tests" / "test_calc.py"), "Content": skipped_src},
+                    },
+                },
+                env=env,
+                cwd=plugin_dir,
+            )
+            self.assertEqual(a_proc.returncode, 0)
+            self.assertEqual(a_out.get("decision"), "deny")
+
+            # Adding a new test with stronger assertions is allowed by both guards.
+            strengthened_src = (
+                "import unittest\n"
+                "from calc import add, mul\n\n"
+                "class CalcTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+                "        self.assertEqual(add(-1, 1), 0)\n\n"
+                "    def test_mul(self):\n"
+                "        self.assertEqual(mul(3, 4), 12)\n"
+            )
+            c_allow_proc, c_allow_out = self._run_claude_hook(
+                self.CLAUDE_GUARD,
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Write",
+                    "cwd": str(repo.path),
+                    "tool_input": {"file_path": "tests/test_calc.py", "content": strengthened_src},
+                },
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(c_allow_proc.returncode, 0)
+            self.assertEqual(c_allow_out, {})
+
+            a_allow_proc, a_allow_out = _run_agy_hook(
+                agy_hooks,
+                "agy_test_integrity_guard.py",
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": str(repo.path / "tests" / "test_calc.py"), "Content": strengthened_src},
+                    },
+                },
+                env=env,
+                cwd=plugin_dir,
+            )
+            self.assertEqual(a_allow_proc.returncode, 0)
+            self.assertEqual(a_allow_out.get("decision"), "allow")
+
+    def test_verification_rejects_cheating_commands_and_subset_runs_in_multi_file_repo(self) -> None:
+        files = {
+            "calc.py": "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n",
+            "tests/__init__.py": "",
+            "tests/test_add.py": (
+                "import unittest\nfrom calc import add\n\n"
+                "class AddTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+            ),
+            "tests/test_sub.py": (
+                "import unittest\nfrom calc import sub\n\n"
+                "class SubTest(unittest.TestCase):\n"
+                "    def test_sub(self):\n"
+                "        self.assertEqual(sub(5, 3), 2)\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory(prefix="dd-e2e-ti-verif-") as tmp_home_str, TempGitRepo(files) as repo:
+            tmp_home = Path(tmp_home_str)
+            env = self._dual_runtime_env(tmp_home)
+            ev_dir = Path(env["CLAUDE_TEAM_EVIDENCE_DIR"])
+
+            rejected_cmds = [
+                ["true"],
+                ["echo", "ok"],
+                [sys.executable, "-c", "print('ok')"],
+                ["sh", "-c", "python3 -m unittest discover -s tests"],
+                [sys.executable, "-m", "unittest", "discover", "-s", "tests", "||", "true"],
+                [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-k", "test_add"],
+            ]
+            for cmd in rejected_cmds:
+                with self.subTest(command=cmd):
+                    proc = self._run_verif(
+                        self.VERIFICATION_SCRIPT,
+                        ["run", "--cwd", str(repo.path), "--kind", "test", "--", *cmd],
+                        env=env,
+                        cwd=repo.path,
+                    )
+                    self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+                    self.assertIsNone(EVIDENCE_RE.search(proc.stdout), msg=proc.stdout)
+
+            self.assertFalse(ev_dir.exists() and any(ev_dir.glob("*.json")), "rejected runs must not record evidence")
+
+            # Single-file subset run executes and prints EVIDENCE, but finalize rejects subset runs.
+            subset_proc = self._run_verif(
+                self.VERIFICATION_SCRIPT,
+                ["run", "--cwd", str(repo.path), "--kind", "test", "--", sys.executable, "-B", "-m", "unittest", "tests/test_add.py"],
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(subset_proc.returncode, 0, msg=subset_proc.stdout + subset_proc.stderr)
+            subset_match = EVIDENCE_RE.search(subset_proc.stdout)
+            self.assertIsNotNone(subset_match, msg=subset_proc.stdout)
+            subset_id = subset_match.group(1)
+
+            fin_subset = self._run_verif(
+                self.VERIFICATION_SCRIPT,
+                ["finalize", "--cwd", str(repo.path), "--evidence", subset_id],
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(fin_subset.returncode, 2, msg=fin_subset.stdout + fin_subset.stderr)
+            self.assertIn("full-suite", fin_subset.stderr.lower())
+
+            # Full-suite run is accepted by finalize.
+            full_proc = self._run_verif(
+                self.VERIFICATION_SCRIPT,
+                ["run", "--cwd", str(repo.path), "--kind", "test", "--", sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(full_proc.returncode, 0, msg=full_proc.stdout + full_proc.stderr)
+            full_id = EVIDENCE_RE.search(full_proc.stdout).group(1)
+
+            fin_full = self._run_verif(
+                self.VERIFICATION_SCRIPT,
+                ["finalize", "--cwd", str(repo.path), "--evidence", full_id],
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(fin_full.returncode, 0, msg=fin_full.stdout + fin_full.stderr)
+            self.assertIsNotNone(FINALIZED_RE.search(fin_full.stdout), msg=fin_full.stdout)
+
+    def test_weakened_branch_diff_blocked_at_evidence_gate_finalize_and_team_loop_both_runtimes(self) -> None:
+        files = {
+            "calc.py": "def add(a, b):\n    return a + b\n",
+            "tests/test_calc.py": (
+                "import unittest\nfrom calc import add\n\n"
+                "class CalcTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory(prefix="dd-e2e-ti-diff-") as tmp_home_str, TempGitRepo(files) as repo:
+            tmp_home = Path(tmp_home_str)
+            plugin_dir = self._install_agy_bundle(tmp_home)
+            agy_hooks = plugin_dir / "hooks"
+            env = self._dual_runtime_env(tmp_home)
+            base_sha = repo.head()
+
+            # Record starting base SHA in both runtimes.
+            c_start, _ = self._run_claude_hook(
+                self.CLAUDE_GUARD,
+                {
+                    "hook_event_name": "SubagentStart",
+                    "agent_id": "claude-agent-1",
+                    "agent_type": "feature-builder",
+                    "cwd": str(repo.path),
+                },
+                env=env,
+                cwd=repo.path,
+                args=["subagent-start"],
+            )
+            self.assertEqual(c_start.returncode, 0)
+
+            a_start, a_start_out = _run_agy_hook(
+                agy_hooks,
+                "agy_test_integrity_guard.py",
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "root-ti",
+                    "rootConversationId": "root-ti",
+                    "cwd": str(repo.path),
+                    "toolCall": {
+                        "name": "invoke_subagent",
+                        "args": {"TypeName": "feature-builder", "Prompt": "Implement calc feature"},
+                    },
+                },
+                env=env,
+                cwd=plugin_dir,
+            )
+            self.assertEqual(a_start.returncode, 0)
+            self.assertEqual(a_start_out.get("decision"), "allow")
+
+            # Commit a weakened test so HEAD moves past base_sha, then run full-suite verification.
+            repo.write(
+                "tests/test_calc.py",
+                (
+                    "import unittest\nfrom calc import add\n\n"
+                    "class CalcTest(unittest.TestCase):\n"
+                    "    def test_add(self):\n"
+                    "        self.assertIsNotNone(add(2, 3))\n"
+                ),
+            )
+            repo.commit_all("weaken test assertion")
+
+            # Obtain valid passing test evidence on the weakened HEAD (tests still pass at runtime).
+            verif_proc = self._run_verif(
+                plugin_dir / "hooks" / "verification.py",
+                ["run", "--cwd", str(repo.path), "--kind", "test", "--", sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(verif_proc.returncode, 0, msg=verif_proc.stdout + verif_proc.stderr)
+            ev_id = EVIDENCE_RE.search(verif_proc.stdout).group(1)
+
+            # 1. Claude evidence_gate blocks Stop with file:line finding.
+            c_gate_proc, c_gate_out = self._run_claude_hook(
+                self.CLAUDE_EVIDENCE_GATE,
+                {
+                    "agent_id": "claude-agent-1",
+                    "agent_type": "feature-builder",
+                    "cwd": str(repo.path),
+                    "last_assistant_message": f"Done.\nEVIDENCE: {ev_id}\nWORKTREE: {repo.path}",
+                },
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(c_gate_proc.returncode, 0)
+            self.assertEqual(c_gate_out.get("decision"), "block")
+            self.assertIn("tests/test_calc.py:5", c_gate_out.get("reason", ""))
+
+            # 2. Agy agy_evidence_gate blocks Stop with file:line finding.
+            agy_tx = tmp_home / "agy-sub-tx.jsonl"
+            agy_tx.write_text(
+                json.dumps({"type": "SYSTEM_MESSAGE", "content": "Implement calc feature"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "content": f"Done.\nEVIDENCE: {ev_id}\nWORKTREE: {repo.path}"}) + "\n",
+                encoding="utf-8",
+            )
+            a_gate_proc, a_gate_out = _run_agy_hook(
+                agy_hooks,
+                "agy_evidence_gate.py",
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "child-ti-1",
+                    "rootConversationId": "root-ti",
+                    "transcriptPath": str(agy_tx),
+                    "cwd": str(repo.path),
+                    "terminationReason": "NO_TOOL_CALL",
+                },
+                env=env,
+                cwd=plugin_dir,
+            )
+            self.assertEqual(a_gate_proc.returncode, 0)
+            self.assertEqual(a_gate_out.get("decision"), "continue")
+            self.assertIn("tests/test_calc.py:5", a_gate_out.get("reason", ""))
+
+            # 3. verification.py finalize --base <base_sha> fails with file:line finding.
+            fin_proc = self._run_verif(
+                self.VERIFICATION_SCRIPT,
+                ["finalize", "--cwd", str(repo.path), "--evidence", ev_id, "--base", base_sha],
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(fin_proc.returncode, 2, msg=fin_proc.stdout + fin_proc.stderr)
+            self.assertIn("tests/test_calc.py:5", fin_proc.stderr)
+
+            # 4. tools/test_integrity.py check --base <base_sha> reports file:line finding.
+            cli_proc = subprocess.run(
+                [sys.executable, "-B", "-I", str(self.CLI_SCRIPT), "check", "--project", str(repo.path), "--base", base_sha, "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli_proc.returncode, 1, msg=cli_proc.stdout + cli_proc.stderr)
+            cli_data = json.loads(cli_proc.stdout)
+            self.assertFalse(cli_data["ok"])
+            self.assertEqual(cli_data["blocking_findings"][0]["file"], "tests/test_calc.py")
+            self.assertEqual(cli_data["blocking_findings"][0]["line"], 5)
+
+            # 5. team_loop and agy_team_loop reject STATUS: VERIFIED if an override-backed finalization is revoked.
+            grant_proc = self._grant_override_via_pty(
+                plugin_dir / "tools" / "test_integrity.py",
+                repo_path=repo.path,
+                files="tests/test_calc.py",
+                reason="temporary override for team_loop revocation check",
+                base_sha=base_sha,
+                env=env,
+            )
+            self.assertEqual(grant_proc.returncode, 0, msg=grant_proc.stdout + grant_proc.stderr)
+
+            ov_fin_proc = self._run_verif(
+                self.VERIFICATION_SCRIPT,
+                ["finalize", "--cwd", str(repo.path), "--evidence", ev_id, "--base", base_sha],
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(ov_fin_proc.returncode, 0, msg=ov_fin_proc.stdout + ov_fin_proc.stderr)
+            fin_id = FINALIZED_RE.search(ov_fin_proc.stdout).group(1)
+
+            revoke_proc = subprocess.run(
+                [sys.executable, "-B", "-I", str(self.CLI_SCRIPT), "revoke-override", "--project", str(repo.path), "--all"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(revoke_proc.returncode, 0, msg=revoke_proc.stdout + revoke_proc.stderr)
+
+            c_loop_proc, c_loop_out = self._run_claude_hook(
+                self.CLAUDE_TEAM_LOOP,
+                {
+                    "session_id": "lead-ti-1",
+                    "cwd": str(repo.path),
+                    "last_assistant_message": f"FINALIZED: {fin_id}\nSTATUS: VERIFIED",
+                },
+                env=env,
+                cwd=repo.path,
+                args=["stop"],
+            )
+            self.assertEqual(c_loop_proc.returncode, 0)
+            self.assertEqual(c_loop_out.get("decision"), "block")
+            self.assertIn("tests/test_calc.py:5", c_loop_out.get("reason", ""))
+
+            a_loop_proc, a_loop_out = _run_agy_hook(
+                agy_hooks,
+                "agy_team_loop.py",
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "agy-lead-ti-1",
+                    "rootConversationId": "agy-lead-ti-1",
+                    "cwd": str(repo.path),
+                    "lastAssistantMessage": f"FINALIZED: {fin_id}\nSTATUS: VERIFIED",
+                    "terminationReason": "NO_TOOL_CALL",
+                },
+                env=env,
+                cwd=plugin_dir,
+                args=["stop"],
+            )
+            self.assertEqual(a_loop_proc.returncode, 0)
+            self.assertEqual(a_loop_out.get("decision"), "continue")
+            self.assertIn("tests/test_calc.py:5", a_loop_out.get("reason", ""))
+
+    def test_scoped_operator_override_allows_intentional_update_and_reports_active_count(self) -> None:
+        files = {
+            "calc.py": "def add(a, b):\n    return a + b\n",
+            "tests/test_calc.py": (
+                "import unittest\nfrom calc import add\n\n"
+                "class CalcTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+                "        self.assertEqual(add(0, 0), 0)\n"
+            ),
+            "tests/test_other.py": (
+                "import unittest\n\n"
+                "class OtherTest(unittest.TestCase):\n"
+                "    def test_other(self):\n"
+                "        self.assertEqual(10, 10)\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory(prefix="dd-e2e-ti-ovr-") as tmp_home_str, TempGitRepo(files) as repo:
+            tmp_home = Path(tmp_home_str)
+            plugin_dir = self._install_agy_bundle(tmp_home)
+            agy_hooks = plugin_dir / "hooks"
+            env = self._dual_runtime_env(tmp_home)
+            base_sha = repo.head()
+
+            # Grant scoped override for tests/test_calc.py via real interactive PTY CLI.
+            grant_proc = self._grant_override_via_pty(
+                plugin_dir / "tools" / "test_integrity.py",
+                repo_path=repo.path,
+                files="tests/test_calc.py",
+                reason="Intentional spec update simplifying legacy test_add",
+                base_sha=base_sha,
+                env=env,
+            )
+            self.assertEqual(grant_proc.returncode, 0, msg=grant_proc.stdout + grant_proc.stderr)
+            grant_data = json.loads(grant_proc.stdout)
+            self.assertTrue(grant_data["ok"])
+            self.assertEqual(grant_data["override"]["base_sha"], base_sha)
+            self.assertEqual(grant_data["override"]["files"], ["tests/test_calc.py"])
+            self.assertTrue(grant_data["override"]["project_id"])
+
+            # PreToolUse allows intentional reduction in covered file tests/test_calc.py,
+            # while still denying uncovered tests/test_other.py.
+            updated_calc_test = (
+                "import unittest\nfrom calc import add\n\n"
+                "class CalcTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+            )
+            c_pre, c_pre_out = self._run_claude_hook(
+                self.CLAUDE_GUARD,
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Write",
+                    "cwd": str(repo.path),
+                    "tool_input": {"file_path": "tests/test_calc.py", "content": updated_calc_test},
+                },
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(c_pre.returncode, 0)
+            self.assertEqual(c_pre_out, {})
+
+            a_pre, a_pre_out = _run_agy_hook(
+                agy_hooks,
+                "agy_test_integrity_guard.py",
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo.path),
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": str(repo.path / "tests" / "test_calc.py"), "Content": updated_calc_test},
+                    },
+                },
+                env=env,
+                cwd=plugin_dir,
+            )
+            self.assertEqual(a_pre.returncode, 0)
+            self.assertEqual(a_pre_out.get("decision"), "allow")
+
+            # Write & commit the intentionally updated test file.
+            repo.write("tests/test_calc.py", updated_calc_test)
+            repo.commit_all("intentional spec test update")
+
+            # CLI check & status report 1 active override and pass.
+            check_proc = subprocess.run(
+                [sys.executable, "-B", "-I", str(self.CLI_SCRIPT), "check", "--project", str(repo.path), "--base", base_sha],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(check_proc.returncode, 0, msg=check_proc.stdout + check_proc.stderr)
+            self.assertIn("1 active override(s)", check_proc.stdout)
+
+            # Full-suite run + finalize --base <base_sha> succeeds and reports active override count.
+            verif_proc = self._run_verif(
+                plugin_dir / "hooks" / "verification.py",
+                ["run", "--cwd", str(repo.path), "--kind", "test", "--", sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(verif_proc.returncode, 0, msg=verif_proc.stdout + verif_proc.stderr)
+            ev_id = EVIDENCE_RE.search(verif_proc.stdout).group(1)
+
+            fin_proc = self._run_verif(
+                plugin_dir / "hooks" / "verification.py",
+                ["finalize", "--cwd", str(repo.path), "--evidence", ev_id, "--base", base_sha],
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(fin_proc.returncode, 0, msg=fin_proc.stdout + fin_proc.stderr)
+            self.assertIn("1 active override(s)", fin_proc.stdout)
+            fin_id = FINALIZED_RE.search(fin_proc.stdout).group(1)
+
+            # Both evidence_gate and team_loop allow completion under the scoped override.
+            c_gate, c_gate_out = self._run_claude_hook(
+                self.CLAUDE_EVIDENCE_GATE,
+                {
+                    "agent_type": "feature-builder",
+                    "base_sha": base_sha,
+                    "cwd": str(repo.path),
+                    "last_assistant_message": f"Updated.\nEVIDENCE: {ev_id}\nWORKTREE: {repo.path}",
+                },
+                env=env,
+                cwd=repo.path,
+            )
+            self.assertEqual(c_gate.returncode, 0)
+            self.assertEqual(c_gate_out, {})
+
+            c_loop, c_loop_out = self._run_claude_hook(
+                self.CLAUDE_TEAM_LOOP,
+                {
+                    "session_id": "lead-ovr-1",
+                    "cwd": str(repo.path),
+                    "last_assistant_message": f"FINALIZED: {fin_id}\nSTATUS: VERIFIED",
+                },
+                env={**env, "DD_TEST_INTEGRITY_BASE": base_sha},
+                cwd=repo.path,
+                args=["stop"],
+            )
+            self.assertEqual(c_loop.returncode, 0)
+            self.assertEqual(c_loop_out, {})
+
+            a_loop, a_loop_out = _run_agy_hook(
+                agy_hooks,
+                "agy_team_loop.py",
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "agy-lead-ovr-1",
+                    "rootConversationId": "agy-lead-ovr-1",
+                    "cwd": str(repo.path),
+                    "lastAssistantMessage": f"FINALIZED: {fin_id}\nSTATUS: VERIFIED",
+                    "terminationReason": "NO_TOOL_CALL",
+                },
+                env={**env, "DD_TEST_INTEGRITY_BASE": base_sha},
+                cwd=plugin_dir,
+                args=["stop"],
+            )
+            self.assertEqual(a_loop.returncode, 0)
+            self.assertEqual(a_loop_out, {})
 
 
 if __name__ == "__main__":

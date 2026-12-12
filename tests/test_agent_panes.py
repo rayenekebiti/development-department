@@ -355,9 +355,11 @@ class InstallCase(unittest.TestCase):
         command = 'python3 -I "$HOME"/.claude/hooks/team/agent_panes.py hook'
         ours = {"hooks": [{"type": "command", "command": command, "timeout": 10}]}  # no matcher: every agent
         snippet = json.loads((ROOT / "settings" / "settings-snippet.json").read_text())["hooks"]
+        start_guard = snippet["SubagentStart"][1]
+        self.assertIn("test_integrity_guard.py", start_guard["hooks"][0]["command"])
         gate = snippet["SubagentStop"][0]
         self.assertIn("evidence_gate.py", gate["hooks"][0]["command"])
-        self.assertEqual(data["hooks"]["SubagentStart"], [mine, ours])
+        self.assertEqual(data["hooks"]["SubagentStart"], [mine, ours, start_guard])
         self.assertEqual(data["hooks"]["SubagentStop"], [mine, gate, ours])
         self.assertEqual(data["model"], "x")
         self.assertEqual((home / ".claude" / "hooks" / "team" / "agent_panes.py").read_bytes(), SCRIPT.read_bytes())

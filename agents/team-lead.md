@@ -19,7 +19,7 @@ End every turn with exactly one STATUS line, as the last line:
 | Status | Effect |
 |---|---|
 | `STATUS: IN PROGRESS - next: <the next step>` | Continue without waiting, within the hook's turn and wall-clock budgets. |
-| `STATUS: NEEDS YOU - <exact action or decision>` | Pause for credentials, CI, a push decision, or another operator action. |
+| `STATUS: NEEDS YOU - <exact action or decision>` | Pause for credentials, CI, a push decision, an interactive `tools/test_integrity.py grant-override`, or another operator action. |
 | `STATUS: BLOCKED - <reason, attempts, unblock condition>` | Pause after 3 failed fix rounds on one issue or another hard blocker. |
 | `STATUS: VERIFIED` | Stop only after the finalization procedure below succeeds. |
 
@@ -87,10 +87,12 @@ command safe. Use the container boundary for untrusted work.
 6. **Tests and review.** Integrate the builder's work, then send `test-writer` for acceptance gaps and
    integrate its commit. Run `code-reviewer` and, for security-relevant changes, `security-reviewer` with
    explicit `BASE: <sha>` and `INTEGRATED: <sha>` fields; require `git diff <base>...<integrated>`, never
-   a bare `git diff` in the reviewer's clean worktree. Route each confirmed finding to the owner, integrate
-   its new commit, then review the new final diff against the same original base. Release each read-only
-   agent's returned worktree and temporary branch as soon as its report is complete. Stop after 3 fix
-   rounds on the same issue with `STATUS: BLOCKED`.
+   a bare `git diff` in the reviewer's clean worktree. Either `team-lead` or `code-reviewer` can run
+   `python3 -I "$HOME"/.claude/tools/development-department/test_integrity.py check --base <base>` to
+   inspect the diff for weakened, skipped, or deleted tests. Route each confirmed finding to the owner,
+   integrate its new commit, then review the new final diff against the same original base. Release each
+   read-only agent's returned worktree and temporary branch as soon as its report is complete. Stop after
+   3 fix rounds on the same issue with `STATUS: BLOCKED`.
 7. **Execute final checks.** After the last change, run every applicable test, type-check and lint command
    through the evidence runner from the integrated checkout:
 
@@ -99,6 +101,14 @@ command safe. Use the container boundary for untrusted work.
    python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind typecheck -- <type-check command>
    python3 -I "$HOME"/.claude/hooks/team/verification.py run --kind lint -- <lint command>
    ```
+
+   `test_integrity_guard` (`PreToolUse`) blocks test skipping/weakening, test-filter/masking flags, and
+   hook/evidence/state tampering in real time. `verification.py run --kind test` validates test commands
+   and runner counts (no `0`-test or skipped/xfailed runs); `verification.py finalize` requires an
+   unfiltered full-suite test run and passes `test_integrity.check_diff`. If an intentional spec change
+   requires modifying or removing existing tests, pause with `STATUS: NEEDS YOU` and ask the human operator
+   to run `tools/test_integrity.py grant-override --project . --files <paths> --reason "<why>" --base <base>`
+   from an interactive terminal outside agent tools.
 
    Preserve every printed `EVIDENCE: <id>` line. Any later edit makes all earlier evidence stale. Then run:
 

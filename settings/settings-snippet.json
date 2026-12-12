@@ -9,6 +9,12 @@
         "hooks": [
           { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/live_key_guard.py", "timeout": 10 }
         ]
+      },
+      {
+        "matcher": "Bash|Edit|MultiEdit|Write|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/test_integrity_guard.py", "timeout": 10 }
+        ]
       }
     ],
     "PostToolUse": [
@@ -23,6 +29,11 @@
       {
         "hooks": [
           { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/agent_panes.py hook", "timeout": 10 }
+        ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 -I \"$HOME\"/.claude/hooks/team/test_integrity_guard.py subagent-start", "timeout": 10 }
         ]
       }
     ],
